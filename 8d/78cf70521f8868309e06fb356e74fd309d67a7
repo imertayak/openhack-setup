@@ -1,0 +1,18 @@
+LICENSE
+  h_8bd9beecdac7d7 1-661
+NOTICE.md
+  h_8bd9beecdac7d7 8-12
+README.md
+  h_8bd9beecdac7d7 38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8d78cf70521f8868309e06fb356e74fd309d67a7",
+  "prompts": {},
+  "humans": {
+    "h_8bd9beecdac7d7": {
+      "author": "imertayak <i.mertayak@gmail.com>"
+    }
+  }
+}
