@@ -31,6 +31,12 @@ openhack-setup/
     └── openhack-repro          # Safe reproducer/test draft for validated Critical/High findings
 ```
 
+## Credits and License Notice
+
+This is an **unofficial** setup and enhancement package for [OpenHack](https://github.com/openhackai/OpenHack), not affiliated with or endorsed by the OpenHack project.
+
+OpenHack is Copyright (c) 2026 OpenHack and licensed under the **GNU Affero General Public License, version 3 only (AGPL-3.0-only)**. This package does not bundle the OpenHack binary; `install.sh` downloads it from the official release channel. Review the upstream [LICENSE](https://github.com/openhackai/OpenHack/blob/main/LICENSE) and source-sharing obligations before redistributing modified OpenHack builds. The scripts and configuration in this repository are independent add-ons that call or patch OpenHack at install time.
+
 ## Requirements
 
 - Linux (x86_64 / arm64; glibc; Alpine/musl is not supported)
