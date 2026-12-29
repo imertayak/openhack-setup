@@ -1,0 +1,52 @@
+.gitignore
+  h_8bd9beecdac7d7 1-12
+README.md
+  h_8bd9beecdac7d7 1-178
+config/semgrep-rules.yml
+  h_8bd9beecdac7d7 1-57
+install-deps.sh
+  h_8bd9beecdac7d7 1-144
+install.sh
+  h_8bd9beecdac7d7 1-320
+patch_openhack.py
+  h_8bd9beecdac7d7 1-129
+scripts/openhack-autoresume
+  h_8bd9beecdac7d7 1-161
+scripts/openhack-benchmark
+  h_8bd9beecdac7d7 1-80
+scripts/openhack-codesec-enrich
+  h_8bd9beecdac7d7 1-188
+scripts/openhack-enrich-all
+  h_8bd9beecdac7d7 1-13
+scripts/openhack-evidence-fix
+  h_8bd9beecdac7d7 1-233
+scripts/openhack-export
+  h_8bd9beecdac7d7 1-119
+scripts/openhack-finalize
+  h_8bd9beecdac7d7 1-249
+scripts/openhack-iac-enrich
+  h_8bd9beecdac7d7 1-203
+scripts/openhack-judge-llm
+  h_8bd9beecdac7d7 1-487
+scripts/openhack-repro
+  h_8bd9beecdac7d7 1-145
+scripts/openhack-sast-enrich
+  h_8bd9beecdac7d7 1-164
+scripts/openhack-sca-enrich
+  h_8bd9beecdac7d7 1-353
+scripts/openhack-static-enrich
+  h_8bd9beecdac7d7 1-357
+scripts/openhack-suppress
+  h_8bd9beecdac7d7 1-45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1c5c6852df5a9e80f89e05babc49ec867bb235c8",
+  "prompts": {},
+  "humans": {
+    "h_8bd9beecdac7d7": {
+      "author": "imertayak <i.mertayak@gmail.com>"
+    }
+  }
+}
