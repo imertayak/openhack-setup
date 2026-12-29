@@ -1,0 +1,16 @@
+NOTICE.md
+  h_8bd9beecdac7d7 1-15
+README.md
+  h_8bd9beecdac7d7 34-39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9cf987a2ff2bc36e97a42c05e8c3a0e06d45c3e2",
+  "prompts": {},
+  "humans": {
+    "h_8bd9beecdac7d7": {
+      "author": "imertayak <i.mertayak@gmail.com>"
+    }
+  }
+}
