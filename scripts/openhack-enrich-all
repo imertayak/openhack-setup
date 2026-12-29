@@ -1,0 +1,13 @@
+#!/bin/sh
+# Deterministic enrichment + finalize + Judge LLM multi-judge pipeline (for cron)
+DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+"$DIR/openhack-sca-enrich"
+"$DIR/openhack-iac-enrich"
+"$DIR/openhack-sast-enrich"
+"$DIR/openhack-codesec-enrich"
+"$DIR/openhack-static-enrich"
+"$DIR/openhack-evidence-fix" --auto
+"$DIR/openhack-finalize"
+"$DIR/openhack-judge-llm" --auto
+"$DIR/openhack-evidence-fix" --auto
+"$DIR/openhack-finalize"

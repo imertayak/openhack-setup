@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""OpenHack automatic resume watcher.
+
+Scans ~/.openhack/projects/*/scans/*.json; resumes 'partial' scans whose snapshot is
+not limited until they become 'complete'. Runs every minute via cron; a lock file
+prevents concurrent runs.
+"""
+import fcntl
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+BIN = os.environ.get("OH_BIN", os.path.expanduser("~/.local/bin/openhack-enhanced"))
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+LOG = os.path.join(OH_HOME, "autoresume.log")
+LOCK = os.path.join(OH_HOME, "autoresume.lock")
+STATE = os.path.join(OH_HOME, "autoresume-state.json")
+MAX_ATTEMPTS = 40
+MAX_PER_RUN = 12
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_state():
+    try:
+        with open(STATE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    try:
+        tmp = STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=2, sort_keys=True)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+def scan_files():
+    return sorted(glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json")))
+
+
+def summarize(s):
+    tasks = (s.get("execution") or {}).get("tasks") or []
+    states = {}
+    for t in tasks:
+        states[t.get("state")] = states.get(t.get("state"), 0) + 1
+    return "state=%s findings=%d tasks=%s err=%s" % (
+        s.get("state"), len(s.get("findings") or []), states, (s.get("error") or "")[:160])
+
+
+def main():
+    try:
+        lockf = open(LOCK, "w")
+    except OSError as e:
+        print("lock open error:", e, file=sys.stderr)
+        return 1
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        # Another watcher is already running
+        return 0
+
+    state = load_state()
+    changed = False
+    try:
+        for path in scan_files():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    s = json.load(f)
+            except Exception:
+                continue
+            sid = s.get("id") or os.path.splitext(os.path.basename(path))[0]
+            if s.get("state") != "partial":
+                # Clear the counter once the scan completes
+                if sid in state and s.get("state") == "complete":
+                    state.pop(sid, None)
+                    changed = True
+                continue
+            inv = s.get("inventory") or {}
+            err = s.get("error") or ""
+            if inv.get("limited") or "Source snapshot is incomplete" in err:
+                if state.get(sid, {}).get("skipped") != "snapshot-limited":
+                    log("SKIP %s (%s): snapshot limited / omissions; resume cannot fix this" % (sid, s.get("project")))
+                    state.setdefault(sid, {})["skipped"] = "snapshot-limited"
+                    changed = True
+                continue
+            rec = state.setdefault(sid, {})
+            attempts = int(rec.get("attempts", 0))
+            if attempts >= MAX_ATTEMPTS:
+                if rec.get("flagged") != "max-attempts":
+                    log("SKIP %s (%s): still not complete after %d resume attempts" % (sid, s.get("project"), attempts))
+                    rec["flagged"] = "max-attempts"
+                    changed = True
+                continue
+            log("PARTIAL %s (%s): %s -> starting resume" % (sid, s.get("project"), summarize(s)))
+            for i in range(MAX_PER_RUN):
+                if attempts >= MAX_ATTEMPTS:
+                    break
+                attempts += 1
+                rec["attempts"] = attempts
+                changed = True
+                save_state(state)
+                t0 = time.time()
+                try:
+                    r = subprocess.run([BIN, "resume", sid, "--json"], capture_output=True, text=True, timeout=1800)
+                except Exception as e:
+                    log("RESUME_ERR %s attempt=%d: %r" % (sid, attempts, e))
+                    break
+                out = (r.stdout or "").strip()
+                try:
+                    ns = json.loads(out)
+                except Exception:
+                    log("RESUME_PARSE_FAIL %s attempt=%d rc=%s stdout=%s stderr=%s" % (
+                        sid, attempts, r.returncode, out[:200], (r.stderr or "")[:200]))
+                    time.sleep(2)
+                    continue
+                log("RESUME %s attempt=%d rc=%d elapsed=%ds %s" % (sid, attempts, r.returncode, round(time.time() - t0), summarize(ns)))
+                s = ns
+                if ns.get("state") == "complete":
+                    state.pop(sid, None)
+                    changed = True
+                    log("COMPLETE %s (%s) findings=%d" % (sid, ns.get("project"), len(ns.get("findings") or [])))
+                    break
+                if ns.get("state") != "partial":
+                    break
+                if (ns.get("inventory") or {}).get("limited") or "Source snapshot is incomplete" in (ns.get("error") or ""):
+                    log("SKIP %s: snapshot limited after resume" % sid)
+                    state.setdefault(sid, {})["skipped"] = "snapshot-limited"
+                    changed = True
+                    break
+            else:
+                log("CONTINUE %s: will continue from where it left off on the next cron run (attempt=%d)" % (sid, attempts))
+        if changed:
+            save_state(state)
+    finally:
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lockf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

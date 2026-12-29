@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Performs root-cause clustering, rejected cleanup and FP/suppression handling on OpenHack reports.
+
+Runs via cron; only processes complete scans whose file or suppression list has changed.
+- Removes validation=rejected findings from the main list and writes them to ~/.openhack/rejected/<scan>.json.
+- Removes findings matching ~/.openhack/suppressions.json (sidecar: suppressed).
+- Moves similar-titled LLM findings in the same file into the primary finding's duplicateReports field.
+"""
+import fcntl
+import difflib
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+LOG = os.path.join(OH_HOME, "finalize.log")
+LOCK = os.path.join(OH_HOME, "finalize.lock")
+STATE = os.path.join(OH_HOME, "finalize-state.json")
+SUPPRESS = os.path.join(OH_HOME, "suppressions.json")
+REJECTED_DIR = os.path.join(OH_HOME, "rejected")
+SUPPRESSED_DIR = os.path.join(OH_HOME, "suppressed")
+
+SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+VAL_ORDER = {"validated": 0, "uncertain": 1, "rejected": 2, "pending": 3}
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def norm(t):
+    return re.sub(r"[^a-z0-9 ]", "", (t or "").lower())
+
+
+def sim(a, b):
+    return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio()
+
+
+def load_json(path, default):
+    try:
+        return json.load(open(path, "r", encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_state(st):
+    try:
+        tmp = STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=2, sort_keys=True)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+def sidecar_write(dirpath, sid, findings):
+    if not findings:
+        return
+    os.makedirs(dirpath, exist_ok=True)
+    os.chmod(dirpath, 0o700)
+    p = os.path.join(dirpath, sid + ".json")
+    old = load_json(p, [])
+    seen = set((f.get("id"), f.get("validationReason")) for f in old)
+    for f in findings:
+        k = (f.get("id"), f.get("validationReason"))
+        if k not in seen:
+            old.append(f); seen.add(k)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(old, f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+def is_deterministic(f):
+    vr = f.get("validationReason") or ""
+    return vr.startswith(("Trivy SCA", "gitleaks", "static-rule"))
+
+
+def suppressed(f, sups):
+    for s in sups:
+        if f.get("file") != s.get("file"):
+            continue
+        if s.get("cwe") and f.get("cwe") != s.get("cwe"):
+            continue
+        if s.get("title") and sim(f.get("title", ""), s.get("title", "")) < 0.55:
+            continue
+        return True
+    return False
+
+
+def finalize(path, scan, sups, st):
+    sig = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    sig += "|" + hashlib.sha256(json.dumps(sups, sort_keys=True).encode()).hexdigest()[:16]
+    sid = scan.get("id") or os.path.splitext(os.path.basename(path))[0]
+    if st.get(sid, {}).get("sig") == sig:
+        return False
+    findings = list(scan.get("findings", []))
+    n0 = len(findings)
+
+    # 1) Remove rejected findings
+    rejected = [f for f in findings if f.get("validation") == "rejected"]
+    keep = [f for f in findings if f.get("validation") != "rejected"]
+    if rejected:
+        sidecar_write(REJECTED_DIR, sid, rejected)
+
+    # 2) Apply suppressions
+    sup_hits = [f for f in keep if suppressed(f, sups)]
+    if sup_hits:
+        sidecar_write(SUPPRESSED_DIR, sid, sup_hits)
+    keep = [f for f in keep if not suppressed(f, sups)]
+
+    # 3) Duplicate clustering (LLM findings only; deterministic findings are kept as-is)
+    n = len(keep)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(n):
+        if is_deterministic(keep[i]):
+            continue
+        for j in range(i + 1, n):
+            if is_deterministic(keep[j]):
+                continue
+            if keep[i].get("file") != keep[j].get("file"):
+                continue
+            if keep[i].get("cwe") != keep[j].get("cwe"):
+                # Even with different CWEs, titles may be very similar (same root cause)
+                if sim(keep[i].get("title", ""), keep[j].get("title", "")) < 0.72:
+                    continue
+            elif sim(keep[i].get("title", ""), keep[j].get("title", "")) < 0.62:
+                continue
+            parent[find(i)] = find(j)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    final = []
+    removed_dups = 0
+    for idxs in groups.values():
+        if len(idxs) == 1:
+            final.append(keep[idxs[0]])
+            continue
+        # Choose the best primary finding
+        idxs_sorted = sorted(idxs, key=lambda k: (
+            SEV_ORDER.get((keep[k].get("severity") or "").lower(), 9),
+            VAL_ORDER.get(keep[k].get("validation") or "", 9),
+            -(len(keep[k].get("summary") or ""))))
+        primary = dict(keep[idxs_sorted[0]])
+        dups = primary.get("duplicateReports") or []
+        for k in idxs_sorted[1:]:
+            dups.append(keep[k])
+        primary["duplicateReports"] = dups
+        final.append(primary)
+        removed_dups += len(idxs_sorted) - 1
+
+    final.sort(key=lambda f: (SEV_ORDER.get((f.get("severity") or "").lower(), 9), f.get("file") or "", int(str(f.get("line") or 0)) if str(f.get("line") or "").isdigit() else 0))
+    changed = (len(final) != n0) or bool(rejected) or bool(sup_hits) or removed_dups > 0
+    if changed:
+        fresh = dict(scan)
+        fresh["findings"] = final
+        events = list(fresh.get("events", []))
+        events.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                       "message": "finalize: rejected=%d suppressed=%d duplicates_merged=%d findings %d->%d" % (
+                           len(rejected), len(sup_hits), removed_dups, n0, len(final))})
+        if len(events) > 300:
+            events = events[-300:]
+        fresh["events"] = events
+        directory = os.path.dirname(path) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".finalize.", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(fresh, f, ensure_ascii=False, separators=(",", ":"))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except Exception:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
+        log("FINALIZE %s: findings %d -> %d (rejected %d, suppressed %d, merged dups %d)" % (
+            sid, n0, len(final), len(rejected), len(sup_hits), removed_dups))
+        sig_after = hashlib.sha256(open(path, "rb").read()).hexdigest() + "|" + hashlib.sha256(json.dumps(sups, sort_keys=True).encode()).hexdigest()[:16]
+        st.setdefault(sid, {})["sig"] = sig_after
+        st[sid]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        return True
+    else:
+        st.setdefault(sid, {})["sig"] = sig
+        st[sid]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        return False
+
+
+def main():
+    only = sys.argv[1] if len(sys.argv) > 1 else None
+    os.makedirs(OH_HOME, exist_ok=True)
+    try:
+        os.chmod(OH_HOME, 0o700)
+    except OSError:
+        pass
+    lockf = open(LOCK, "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    st = load_json(STATE, {})
+    sups = load_json(SUPPRESS, [])
+    if isinstance(sups, dict):
+        sups = sups.get("suppressions", [])
+    changed = False
+    try:
+        for path in sorted(glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json"))):
+            if only and only not in os.path.basename(path):
+                continue
+            try:
+                scan = json.load(open(path, "r", encoding="utf-8"))
+            except Exception:
+                continue
+            if scan.get("state") != "complete":
+                continue
+            try:
+                if finalize(path, scan, sups, st):
+                    changed = True
+            except Exception as e:
+                log("FINALIZE_ERR %s: %r" % (scan.get("id"), e))
+        if changed or st:
+            save_state(st)
+    finally:
+        try: fcntl.flock(lockf, fcntl.LOCK_UN)
+        except OSError: pass
+        lockf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

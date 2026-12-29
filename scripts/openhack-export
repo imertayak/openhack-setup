@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Export an OpenHack scan report as CSV/SARIF/JSON.
+
+Usage: openhack-export <scan-id> [--outdir DIR]
+Generated files (default ~/.openhack/exports/<scan-id>/):
+  findings.csv        (all findings - same 12-column format)
+  high-signal.csv     (CRITICAL+HIGH)
+  validated.csv       (validation=validated)
+  needs-triage.csv    (uncertain; critical/high/medium)
+  hardening.csv       (low)
+  sarif.json          (SARIF 2.1.0)
+  summary.json
+"""
+import argparse, csv, glob, json, os, re, sys, time
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+HEADER = "severity,category,file,line,end_line,status,change,finding,note,judged_by,judged_at,finding_id\r\n"
+SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def clean(x):
+    return (str(x) if x is not None else "").strip()
+
+
+def cat(f):
+    m = re.search(r"cwe-(\d+)", (f.get("cwe") or "").lower())
+    return "cwe-" + m.group(1) if m else "unknown"
+
+
+def ftext(f):
+    p = [clean(f.get("title")) or "Untitled finding"]
+    if clean(f.get("summary")): p.append("\n**Description:**\n\n" + clean(f.get("summary")))
+    if clean(f.get("evidence")): p.append("\n**Evidence:**\n\n```\n" + clean(f.get("evidence")) + "\n```")
+    if clean(f.get("dataFlow")): p.append("\n**Data Flow:**\n\n" + clean(f.get("dataFlow")))
+    if clean(f.get("impact")): p.append("\n**Impact:**\n\n" + clean(f.get("impact")))
+    if clean(f.get("remediation")): p.append("\n**Remediation:**\n\n" + clean(f.get("remediation")))
+    val = clean(f.get("validation")); vr = clean(f.get("validationReason"))
+    if val or vr: p.append("\n**Validation:** " + val + (" — " + vr if vr else ""))
+    dups = f.get("duplicateReports") or []
+    if dups: p.append("\n**Merged duplicate findings:** " + " | ".join(clean(d.get("title")) for d in dups))
+    return "\n".join(p)
+
+
+def write_csv(path, rows, sid):
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        fh.write(HEADER)
+        w = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC, lineterminator="\r\n")
+        for i, f in enumerate(rows, 1):
+            line = int(str(f.get("line"))) if str(f.get("line") or "").isdigit() else f.get("line")
+            end = f.get("endLine"); end = int(str(end)) if str(end or "").isdigit() else None
+            w.writerow([(f.get("severity") or "").upper(), cat(f), f.get("file") or "", line, end, "open", "standing", ftext(f), "", "", "", "%s-s%05d" % (sid, i)])
+
+
+def to_sarif(rows, sid):
+    rules = {}; results = []
+    for f in rows:
+        cwe = (f.get("cwe") or "CWE-000").upper()
+        if cwe not in rules:
+            rules[cwe] = {"id": cwe, "name": cwe, "shortDescription": {"text": cwe}}
+        sev = (f.get("severity") or "low").lower()
+        level = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}.get(sev, "note")
+        try:
+            line = int(f.get("line") or 1); end = int(f.get("endLine") or line)
+        except Exception:
+            line = end = 1
+        results.append({
+            "ruleId": cwe, "level": level,
+            "message": {"text": "[%s] %s — %s" % (sev.upper(), f.get("title") or "", (f.get("summary") or "")[:600])},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.get("file") or ""}, "region": {"startLine": max(1, line), "endLine": max(1, end)}}}],
+            "properties": {"severity": sev, "validation": f.get("validation"), "finding_id": f.get("id"), "validation_reason": (f.get("validationReason") or "")[:500]},
+        })
+    return {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [{"tool": {"driver": {"name": "OpenHack", "version": "2.1.1", "rules": list(rules.values())}},
+                  "results": results, "properties": {"scan_id": sid, "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}],
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("scan_id")
+    ap.add_argument("--outdir", default="")
+    a = ap.parse_args()
+    paths = [p for p in glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json")) if a.scan_id in os.path.basename(p)]
+    if not paths:
+        print("Scan not found:", a.scan_id); return 1
+    s = json.load(open(paths[0], "r", encoding="utf-8"))
+    sid = s.get("id") or a.scan_id
+    out = a.outdir or os.path.join(OH_HOME, "exports", sid)
+    os.makedirs(out, exist_ok=True)
+    findings = list(s.get("findings", []))
+    fs = sorted(findings, key=lambda f: (SEV_ORDER.get((f.get("severity") or "").lower(), 9), f.get("file") or "", int(str(f.get("line") or 0)) if str(f.get("line") or "").isdigit() else 0))
+    write_csv(os.path.join(out, "findings.csv"), fs, sid)
+    write_csv(os.path.join(out, "high-signal.csv"), [f for f in fs if (f.get("severity") or "").lower() in ("critical", "high")], sid)
+    write_csv(os.path.join(out, "validated.csv"), [f for f in fs if f.get("validation") == "validated"], sid)
+    write_csv(os.path.join(out, "needs-triage.csv"), [f for f in fs if f.get("validation") == "uncertain" and (f.get("severity") or "").lower() in ("critical", "high", "medium")], sid)
+    write_csv(os.path.join(out, "hardening.csv"), [f for f in fs if (f.get("severity") or "").lower() == "low"], sid)
+    json.dump(to_sarif(fs, sid), open(os.path.join(out, "sarif.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    summary = {"scan_id": sid, "project": s.get("project"), "state": s.get("state"), "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    for k in ("severity", "validation"):
+        d = {}
+        for f in fs:
+            key = (f.get(k) or "unknown").lower() if k == "severity" else (f.get(k) or "unknown")
+            d[key] = d.get(key, 0) + 1
+        summary[k] = d
+    summary["files"] = {"findings.csv": len(fs), "high-signal.csv": len([f for f in fs if (f.get("severity") or "").lower() in ("critical", "high")]),
+                        "validated.csv": len([f for f in fs if f.get("validation") == "validated"]),
+                        "needs-triage.csv": len([f for f in fs if f.get("validation") == "uncertain" and (f.get("severity") or "").lower() in ("critical", "high", "medium")]),
+                        "hardening.csv": len([f for f in fs if (f.get("severity") or "").lower() == "low"])}
+    json.dump(summary, open(os.path.join(out, "summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print("Export directory:", out)
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

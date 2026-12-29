@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Repairs evidence/line mismatches in OpenHack reports or quarantines the finding.
+
+Usage: openhack-evidence-fix <scan-id> | --auto
+- If the evidence is found at a different line in the source, line/endLine/evidence are corrected automatically.
+- If it cannot be found in the source, the finding is moved to ~/.openhack/quarantine/<scan>.json (removed from the main list).
+"""
+import fcntl
+import glob
+import json
+import os
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+LOG = os.path.join(OH_HOME, "evidence-fix.log")
+LOCK = os.path.join(OH_HOME, "evidence-fix.lock")
+STATE = os.path.join(OH_HOME, "evidence-fix-state.json")
+QUAR_DIR = os.path.join(OH_HOME, "quarantine")
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_json(p, d):
+    try:
+        return json.load(open(p, "r", encoding="utf-8"))
+    except Exception:
+        return d
+
+
+def save_json(p, obj):
+    tmp = p + ".tmp"
+    json.dump(obj, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+    try: os.chmod(tmp, 0o600)
+    except OSError: pass
+    os.replace(tmp, p)
+
+
+def check_evidence(f, root):
+    rel = f.get("file") or ""
+    full = os.path.join(root, rel)
+    if not os.path.isfile(full):
+        return "file not in snapshot"
+    try:
+        lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return "file unreadable"
+    try:
+        ln = int(f.get("line") or 0); eln = int(f.get("endLine") or ln)
+    except Exception:
+        return "invalid line range"
+    ev = (f.get("evidence") or "").strip()
+    if not ev:
+        return "empty evidence"
+    if eln < ln or ln < 1 or eln > len(lines) or eln - ln > 160:
+        return "invalid line range"
+    if ev not in "\n".join(lines[ln - 1:eln]):
+        return "evidence mismatch"
+    return None
+
+
+def repair(f, root):
+    """Returns ('fixed', note) or ('quarantine', reason)."""
+    rel = f.get("file") or ""
+    full = os.path.join(root, rel)
+    if not os.path.isfile(full):
+        return "quarantine", "file not found: " + rel
+    try:
+        lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
+    except OSError as e:
+        return "quarantine", "file unreadable: %r" % e
+    ev = (f.get("evidence") or "").strip()
+    ev_lines = [l.strip() for l in ev.splitlines() if l.strip()] if ev else []
+    if not ev_lines:
+        return "quarantine", "empty evidence"
+    # 1) Exact trimmed block match (single location)
+    matches = []
+    n = len(ev_lines)
+    trimmed = [l.strip() for l in lines]
+    for i in range(0, len(trimmed) - n + 1):
+        if trimmed[i:i + n] == ev_lines:
+            matches.append(i)
+    if len(matches) == 1:
+        i = matches[0]
+        f["line"] = i + 1; f["endLine"] = i + n
+        return "fixed", "relocated block to lines %d-%d" % (i + 1, i + n)
+    # 2) Single-line evidence: unique substring within a line
+    if n == 1:
+        hits = [i for i, l in enumerate(lines) if ev_lines[0] and ev_lines[0] in l.strip()]
+        if len(hits) == 1:
+            i = hits[0]
+            f["line"] = i + 1; f["endLine"] = i + 1
+            f["evidence"] = lines[i].strip()[:6000]
+            return "fixed", "relocated single-line evidence to line %d" % (i + 1)
+    # 3) If the first line matches, move the block there
+    first = ev_lines[0]
+    h1 = [i for i, l in enumerate(trimmed) if first == l]
+    if len(h1) == 1:
+        i = h1[0]
+        end = min(len(lines), i + n)
+        f["line"] = i + 1; f["endLine"] = end
+        return "fixed", "relocated block by first line to lines %d-%d" % (i + 1, end)
+    return "quarantine", "evidence not found in source (%d lines checked)" % len(lines)
+
+
+def process(path, st, force=False, quarantine=False):
+    scan = json.load(open(path, "r", encoding="utf-8"))
+    sid = scan.get("id") or os.path.splitext(os.path.basename(path))[0]
+    if scan.get("state") != "complete":
+        return False
+    if st.get(sid, {}).get("done") and not force:
+        return False
+    root = scan.get("root") or ""
+    findings = scan.get("findings", [])
+    n0 = len(findings)
+    fixed = []; quarantined = []; unverified = []; kept = []
+    for f in findings:
+        err = check_evidence(f, root)
+        old_reason = f.get("validationReason") or ""
+        if err is None:
+            if "evidence does not match" in old_reason.lower():
+                f["validationReason"] = ("Evidence verified against source at lines %s-%s. " % (f.get("line"), f.get("endLine")) + old_reason)[:1000]
+            kept.append(f)
+            continue
+        action, note = repair(f, root)
+        if action == "fixed" and check_evidence(f, root) is None:
+            f["validationReason"] = ("evidence-auto-fixed: %s. " % note + old_reason)[:1000]
+            fixed.append(f); kept.append(f)
+            log("FIXED %s %s: %s" % (sid, f.get("id"), note))
+        elif quarantine:
+            f["validationReason"] = ("quarantine: %s. " % note + old_reason)[:1000]
+            quarantined.append(f)
+        else:
+            # Evidence not found, but do not delete the finding: flag it for human triage
+            f["validationReason"] = ("evidence-unverified: %s. " % note + old_reason)[:1000]
+            unverified.append(f); kept.append(f)
+    if not fixed and not quarantined and not unverified:
+        st.setdefault(sid, {})["done"] = True
+        st[sid]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        return False
+    fresh = json.load(open(path, "r", encoding="utf-8"))
+    if fresh.get("state") != "complete":
+        return False
+    # apply by id to fresh report
+    fix_ids = set(f.get("id") for f in fixed)
+    quar_ids = set(f.get("id") for f in quarantined)
+    newf = []
+    for f in fresh.get("findings", []):
+        if f.get("id") in quar_ids:
+            continue
+        if f.get("id") in fix_ids:
+            # merge updated fields from repaired copy
+            src = next(x for x in fixed if x.get("id") == f.get("id"))
+            f = src
+        newf.append(f)
+    fresh["findings"] = newf
+    events = list(fresh.get("events", []))
+    events.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                   "message": "evidence-fix: %d repaired, %d unverified, %d quarantined, findings %d->%d" % (len(fixed), len(unverified), len(quarantined), n0, len(newf))})
+    if len(events) > 300:
+        events = events[-300:]
+    fresh["events"] = events
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".evfix.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(fresh, fh, ensure_ascii=False, separators=(",", ":"))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+    if quarantined:
+        os.makedirs(QUAR_DIR, exist_ok=True)
+        try: os.chmod(QUAR_DIR, 0o700)
+        except OSError: pass
+        qp = os.path.join(QUAR_DIR, sid + ".json")
+        old = load_json(qp, [])
+        old_ids = set(x.get("id") for x in old)
+        for x in quarantined:
+            if x.get("id") not in old_ids:
+                old.append(x)
+        save_json(qp, old)
+    log("EVIDENCE %s: repaired=%d unverified=%d quarantined=%d findings %d->%d" % (sid, len(fixed), len(unverified), len(quarantined), n0, len(newf)))
+    st.setdefault(sid, {})["done"] = True
+    st[sid]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    return True
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    force = "--force" in sys.argv
+    quarantine = "--quarantine" in sys.argv
+    auto = "--auto" in sys.argv
+    only = args[0] if args else None
+    lockf = open(LOCK, "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    st = load_json(STATE, {})
+    changed = False
+    try:
+        files = sorted(glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json")))
+        for p in files:
+            if only and only not in os.path.basename(p):
+                continue
+            try:
+                if process(p, st, force, quarantine):
+                    changed = True
+            except Exception as e:
+                log("ERR %s: %r" % (p, e))
+        save_json(STATE, st)
+    finally:
+        try: fcntl.flock(lockf, fcntl.LOCK_UN)
+        except OSError: pass
+        lockf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Adds deterministic static rules and gitleaks secret findings to OpenHack reports.
+
+Runs periodically via cron. Processes complete scans that have not been enriched yet;
+does not add findings that collide with LLM findings at the same file/line.
+"""
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+LOG = os.path.join(OH_HOME, "static-enrich.log")
+LOCK = os.path.join(OH_HOME, "static-enrich.lock")
+STATE = os.path.join(OH_HOME, "static-enrich-state.json")
+GITLEAKS = os.environ.get("GITLEAKS_BIN") or shutil.which("gitleaks") or next((x for x in (os.path.expanduser("~/.local/bin/gitleaks"), "/usr/local/bin/gitleaks", "/usr/bin/gitleaks") if os.path.isfile(x)), "gitleaks")
+
+SKIP_DIRS = {".git", "node_modules", "vendor", ".next", "dist", "build", "out", "coverage", ".venv", "venv", "__pycache__", ".cache", ".terraform", ".openhack"}
+TEXT_EXT = {".md", ".yml", ".yaml", ".properties", ".json", ".xml", ".conf", ".ini", ".toml", ".cfg", ".txt", ".env", ".sh", ".tf", ".java", ".kt", ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".html", ".cs", ".go", ".rb", ".php"}
+DOC_EXT = {".md", ".txt", ".adoc", ".rst"}
+CONF_EXT = {".yml", ".yaml", ".properties", ".json", ".xml", ".conf", ".ini", ".toml", ".cfg", ".env"}
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_state():
+    try:
+        with open(STATE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    try:
+        tmp = STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=2, sort_keys=True)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+def norm_title(t):
+    return re.sub(r"[^a-z0-9 ]", "", (t or "").lower())
+
+
+def sim(a, b):
+    import difflib
+    return difflib.SequenceMatcher(None, norm_title(a), norm_title(b)).ratio()
+
+
+def existing_near(existing, file, line, cwe=None, title=None):
+    for f in existing:
+        if f.get("file") != file:
+            continue
+        try:
+            l = int(f.get("line") or 0)
+            e = int(f.get("endLine") or l)
+        except Exception:
+            l = e = 0
+        if abs(l - line) <= 5 or (l <= line <= e):
+            return True
+        if cwe and f.get("cwe") == cwe and title and sim(f.get("title", ""), title) >= 0.6:
+            return True
+    return False
+
+
+def walk_files(root):
+    out = []
+    for dp, dn, fn in os.walk(root):
+        dn[:] = [d for d in dn if d not in SKIP_DIRS]
+        for n in fn:
+            p = os.path.join(dp, n)
+            ext = os.path.splitext(n)[1].lower()
+            if ext in TEXT_EXT or n.lower() in ("dockerfile", "makefile"):
+                out.append(p)
+    return sorted(out)
+
+
+def read_lines(p, max_bytes=1024 * 1024):
+    try:
+        if os.path.getsize(p) > max_bytes:
+            return None
+        return open(p, "r", encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return None
+
+
+def mk(root, rel, line, cwe, severity, title, summary, evidence, dataflow, impact, remediation, validation, reason, source):
+    fid = hashlib.sha256(("%s\x00%s\x00%s\x00%s" % (rel, cwe, evidence, title)).encode("utf-8")).hexdigest()[:12]
+    return {
+        "id": fid, "title": title[:180], "severity": severity, "cwe": cwe,
+        "file": rel, "line": int(line), "endLine": int(line),
+        "summary": summary[:5000], "evidence": evidence[:6000],
+        "dataFlow": dataflow[:5000], "impact": impact[:3000], "remediation": remediation[:5000],
+        "validation": validation, "validationReason": reason[:1000],
+    }
+
+
+def static_candidates(root):
+    res = []
+    for p in walk_files(root):
+        rel = os.path.relpath(p, root).replace("\\", "/")
+        ext = os.path.splitext(p)[1].lower()
+        base = os.path.basename(p).lower()
+        lines = read_lines(p)
+        if not lines:
+            continue
+        text = "\n".join(lines)
+        if ext not in DOC_EXT and ext not in CONF_EXT and base not in ("dockerfile", "makefile"):
+            # In code files, look only for clear patterns such as security configuration lines
+            allow_code = True
+        else:
+            allow_code = True
+        # 1) JWT / security enforcement disabled
+        for i, l in enumerate(lines, 1):
+            if re.search(r"security\s*\.\s*enabled\s*[:=]\s*false", l, re.I) or re.search(r"^\s*enabled\s*:\s*false\s*$", l) and i >= 2 and re.search(r"security", lines[i-2], re.I):
+                title = "JWT enforcement disabled via security.enabled=false"
+                res.append((rel, i, "CWE-306", "high", title,
+                            "Documentation/configuration disables authentication enforcement globally. " + l.strip(),
+                            l.strip(), "Configuration/documentation -> authentication middleware disabled for all endpoints",
+                            "Access to service endpoints without authentication and exposure of customer data.",
+                            "Set security.enabled to true; enforce JWT verification on all services.",
+                            "validated", "static-rule: security.enabled=false", "static"))
+            ctx = "\n".join(lines[max(0, i - 4):min(len(lines), i + 2)])
+            rules_doc_conf = (ext in DOC_EXT or ext in CONF_EXT)
+            # 2) Unauthenticated MCP / sensitive service documentation (docs/config only, with mcp nearby)
+            if rules_doc_conf and re.search(r"(?i)(no authentication|unauthenticated|without authentication|no auth\b)", l) and re.search(r"(?i)\bmcp\b|/mcp", ctx):
+                title = "Unauthenticated MCP/sensitive endpoint documented"
+                res.append((rel, i, "CWE-306", "high", title,
+                            "Documentation states that an MCP/service endpoint runs without authentication. " + l.strip(),
+                            l.strip(), "Documented endpoint -> no authentication -> customer PII / tools exposed",
+                            "An unauthenticated attacker with network access can reach customer data and MCP tools.",
+                            "Add authentication and authorization to the MCP endpoint; update the documentation.",
+                            "validated", "static-rule: unauthenticated endpoint documentation", "static"))
+            # 3) Cleartext HTTP sensitive service (docs/config only + internal network/mcp host)
+            murl = re.search(r"http://([^\s\"'<>/]+)", l, re.I)
+            if rules_doc_conf and murl and not re.search(r"(?i)(localhost|127\.0\.0\.1|0\.0\.0\.0|example|httpbin|schema|w3\.org)", murl.group(1)) and (re.search(r"(?i)(internal|intranet|corp|\.local|\.lan|openshift|apps\.|staging|private)", murl.group(1)) or "/mcp" in l.lower()):
+                title = "Sensitive service endpoint documented over cleartext HTTP"
+                res.append((rel, i, "CWE-319", "medium", title,
+                            "Sensitive service/MCP endpoint is documented over unencrypted HTTP. " + l.strip(),
+                            l.strip(), "Client -> cleartext http:// endpoint -> credentials/PII in transit",
+                            "A passive attacker on the network can read credentials and customer data.",
+                            "Use HTTPS/TLS; disable HTTP except for redirects and update the documentation.",
+                            "validated", "static-rule: cleartext HTTP sensitive endpoint", "static"))
+            # 4) Exposed actuator / management endpoints
+            if re.search(r"include\s*[:=]\s*[\"']?\*", l) and re.search(r"(?i)management\.endpoints|management:|actuator|exposure", l + "\n" + (lines[i-3] if i >= 3 else "") + "\n" + (lines[i-2] if i >= 2 else "")):
+                title = "All actuator/management endpoints exposed"
+                res.append((rel, i, "CWE-200", "medium", title,
+                            "All Spring actuator management endpoints are exposed. " + l.strip(),
+                            l.strip(), "Management endpoints -> include '*' -> env/heapdump/config exposure",
+                            "Unauthenticated access can leak environment variables, configuration and heap dumps.",
+                            "Limit management.endpoints.web.exposure.include to the required endpoints.",
+                            "validated", "static-rule: actuator include wildcard", "static"))
+        # 5) Hardcoded default credentials (docs/config only)
+        if ext in DOC_EXT or ext in CONF_EXT:
+            for i, l in enumerate(lines, 1):
+                if re.match(r"^\s*(#|//|<!--)", l):
+                    continue
+                m = re.search(r'(?i)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token)\b\s*[:=]\s*["\']?([^\s"\'\$,;]{4,})', l)
+                if not m:
+                    continue
+                val = m.group(2)
+                if re.search(r"(\$|\{|\}|<|>|\*|#|env|placeholder|changeme|change[-_]me|your|example|xxxx|\.\.\.|null|none|~|\(|\)|true|false|required|string|value)", val, re.I):
+                    continue
+                if len(val) < 4 or val.lower() in ("password", "secret", "token", "apikey", "api_key"):
+                    continue
+                # Value must contain at least one letter and one digit/special character (like a real default credential)
+                if not (re.search(r"[A-Za-z]", val) and re.search(r"[0-9@!#%^&*_.-]", val)):
+                    continue
+                title = "Hardcoded default credential/secret in configuration or documentation"
+                res.append((rel, i, "CWE-798", "high" if ext in CONF_EXT else "medium", title,
+                            "Embedded or default credential/key found in configuration/documentation. " + re.sub(re.escape(val), "[REDACTED]", l.strip()),
+                            l.strip()[:600], "Config/doc literal secret -> runtime authentication / API access",
+                            "An attacker with repository access can reach live systems using default credentials.",
+                            "Remove the hardcoded secret; use a secret manager or environment variable and rotate the credential.",
+                            "uncertain", "static-rule: hardcoded default credential pattern", "static"))
+    # Deduplicate same file/line/rule
+    seen = set(); out = []
+    for r in res:
+        k = (r[0], r[1], r[2])
+        if k in seen:
+            continue
+        seen.add(k); out.append(r)
+    return out
+
+
+def gitleaks_candidates(root):
+    out = []
+    if not os.path.isfile(GITLEAKS):
+        return out
+    fd, tmp = tempfile.mkstemp(prefix="gitleaks-", suffix=".json", dir="/tmp")
+    os.close(fd)
+    try:
+        r = subprocess.run([GITLEAKS, "dir", root, "--report-format", "json", "--report-path", tmp, "--no-banner", "--redact", "--exit-code", "0"],
+                           capture_output=True, text=True, timeout=180)
+        if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            return out
+        data = json.load(open(tmp, "r", encoding="utf-8"))
+    except Exception as e:
+        log("GITLEAKS_ERR %r" % (e,))
+        return out
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+    for x in data or []:
+        path = x.get("File") or ""
+        ruleid = x.get("RuleID") or "secret"
+        start = int(x.get("StartLine") or 1)
+        end = int(x.get("EndLine") or start)
+        rel = path
+        if path.startswith(root):
+            rel = os.path.relpath(path, root).replace("\\", "/")
+        if re.search(r"(^|/)(vendor|node_modules|test|tests|fixtures|__tests__|spec|dist|build)/|\.min\.(js|css)$|\.map$|\.lock$", rel, re.I):
+            continue
+        if ruleid in ("generic-api-key",):
+            continue
+        lines = read_lines(path) or []
+        src = ""
+        if lines and 1 <= start <= len(lines):
+            src = lines[start - 1]
+        # Skip type annotation / code identifier lines
+        if src and re.match(r"^\s*[a-z_]\w*\s*:\s*[A-Z]\w*", src):
+            continue
+        if src and re.search(r"(?i)example|placeholder|dummy|your[_-]|xxx|redacted|sample", src):
+            continue
+        sev = "high" if re.search(r"(?i)private-key|aws|github|gitlab|slack|stripe|azure|gcp|google|token|password|secret|credential", ruleid) else "medium"
+        title = "Hardcoded secret detected by gitleaks: %s" % ruleid
+        redacted = x.get("Match") or "[REDACTED]"
+        summary = "gitleaks rule %s detected a secret-like value at %s:%d. The value is redacted in the report." % (ruleid, rel, start)
+        out.append(mk(root, rel, start, "CWE-798", sev, title, summary,
+                      "[REDACTED by gitleaks] " + str(redacted)[:200],
+                      "Repository literal -> gitleaks rule %s -> secret/credential exposure" % ruleid,
+                      "A credential/key in the repository can be used for unauthorized access.",
+                      "Remove the secret from code, use an environment variable/secret manager, rotate the key, and clean up history.",
+                      "uncertain", "gitleaks: %s (redacted, not live-verified)" % ruleid, "gitleaks"))
+    return out
+
+
+def tempfile_mkstemp(path):
+    directory = os.path.dirname(path) or "."
+    return tempfile.mkstemp(prefix=".static.", suffix=".tmp", dir=directory)
+
+
+def enrich_scan(path, scan, st):
+    sid = scan.get("id") or os.path.splitext(os.path.basename(path))[0]
+    root = scan.get("root")
+    if not root or not os.path.isdir(root):
+        return False
+    if st.get(sid, {}).get("done"):
+        return False
+    existing = scan.get("findings", [])
+    added = []
+    # static rules
+    for (rel, line, cwe, sev, title, summary, evidence, dataflow, impact, remediation, validation, reason, source) in static_candidates(root):
+        if existing_near(existing, rel, line, cwe, title):
+            continue
+        if existing_near(added, rel, line, cwe, title):
+            continue
+        f = mk(root, rel, line, cwe, sev, title, summary, evidence, dataflow, impact, remediation, validation, reason, source)
+        added.append(f)
+    # gitleaks
+    for f in gitleaks_candidates(root):
+        if existing_near(existing, f["file"], f["line"], f["cwe"], f["title"]):
+            continue
+        if existing_near(added, f["file"], f["line"], f["cwe"], f["title"]):
+            continue
+        added.append(f)
+    if not added:
+        log("STATIC %s: no new static/secret findings" % sid)
+        st.setdefault(sid, {})["done"] = True
+        st[sid]["added"] = 0
+        st[sid]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        return True
+    try:
+        fresh = json.load(open(path, "r", encoding="utf-8"))
+    except Exception:
+        return False
+    if fresh.get("state") != "complete":
+        return False
+    fresh_ids = set(f.get("id") for f in fresh.get("findings", []))
+    really = [f for f in added if f["id"] not in fresh_ids]
+    fresh.setdefault("findings", []).extend(really)
+    events = fresh.setdefault("events", [])
+    events.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                   "message": "static-enrich: %d deterministic static/secret findings added" % len(really)})
+    if len(events) > 300:
+        fresh["events"] = events[-300:]
+    fd, tmpp = tempfile_mkstemp(path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(fresh, f, ensure_ascii=False, separators=(",", ":"))
+        os.chmod(tmpp, 0o600)
+        os.replace(tmpp, path)
+    except Exception:
+        try: os.unlink(tmpp)
+        except OSError: pass
+        raise
+    log("STATIC %s: %d new static/secret findings added (%s)" % (sid, len(really), ", ".join(sorted(set(f.get("validationReason", "").split(":")[0] for f in really)))))
+    st.setdefault(sid, {})["done"] = True
+    st[sid]["added"] = len(really)
+    st[sid]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    return True
+
+
+def main():
+    only = sys.argv[1] if len(sys.argv) > 1 else None
+    lockf = open(LOCK, "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    st = load_state()
+    changed = False
+    try:
+        for path in sorted(glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json"))):
+            if only and only not in os.path.basename(path):
+                continue
+            try:
+                scan = json.load(open(path, "r", encoding="utf-8"))
+            except Exception:
+                continue
+            sid = scan.get("id") or os.path.splitext(os.path.basename(path))[0]
+            if scan.get("state") != "complete" or st.get(sid, {}).get("done"):
+                continue
+            try:
+                if enrich_scan(path, scan, st):
+                    changed = True
+            except Exception as e:
+                log("STATIC_ENRICH_ERR %s: %r" % (sid, e))
+            save_state(st)
+    finally:
+        try: fcntl.flock(lockf, fcntl.LOCK_UN)
+        except OSError: pass
+        lockf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

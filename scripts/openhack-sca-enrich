@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Adds Trivy SCA (dependency/CVE) findings to OpenHack reports.
+
+Runs periodically via cron: finds complete scans that have not been enriched yet,
+runs `trivy fs --scanners vuln` in the target root directory, and adds the results
+to the report as records matching the OpenHack finding schema.
+"""
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+BIN = os.environ.get("OH_BIN", os.path.expanduser("~/.local/bin/openhack-enhanced"))
+TRIVY = os.environ.get("TRIVY_BIN") or shutil.which("trivy") or next((x for x in (os.path.expanduser("~/.local/bin/trivy"), "/usr/local/bin/trivy", "/usr/bin/trivy") if os.path.isfile(x)), "trivy")
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+LOG = os.path.join(OH_HOME, "sca-enrich.log")
+LOCK = os.path.join(OH_HOME, "sca-enrich.lock")
+STATE = os.path.join(OH_HOME, "sca-enrich-state.json")
+SCA_PREFIX = "ttl"  # Unused; SCA records are identified by their id hash
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_state():
+    try:
+        with open(STATE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    try:
+        tmp = STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=2, sort_keys=True)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+def norm_cwe(cwe_ids):
+    for c in cwe_ids or []:
+        m = re.search(r"CWE-(\d+)", str(c), re.I)
+        if m:
+            return "CWE-" + m.group(1)
+    return "CWE-1104"
+
+
+def find_pkg_lines(path, pkg, version):
+    """Find the package block in text lockfiles such as uv.lock / package-lock."""
+    try:
+        lines = open(path, "r", encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return None
+    # uv.lock: name = "pkg" and version = "x" within the next 1-4 lines
+    name_re = re.compile(r'^\s*name\s*=\s*["\']' + re.escape(pkg) + r'["\']')
+    ver_re = re.compile(r'^\s*version\s*=\s*["\']' + re.escape(version) + r'["\']')
+    for i, l in enumerate(lines):
+        if name_re.search(l):
+            for j in range(i, min(len(lines), i + 8)):
+                if ver_re.search(lines[j]):
+                    return lines, i + 1, j + 1
+    # npm package-lock: "node_modules/pkg": { "version": "x"
+    for i, l in enumerate(lines):
+        if ('"' + pkg + '"' in l or '"node_modules/' + pkg + '"' in l) and ('"' + version + '"' in l or version in l):
+            return lines, i + 1, i + 1
+    # Generic search: pkg and version on the same line
+    for i, l in enumerate(lines):
+        if pkg in l and version in l:
+            return lines, i + 1, i + 1
+    return lines, 1, 1
+
+
+_IMPORT_CACHE = {}
+
+
+def imported_in_repo(root, pkg):
+    import re as _re
+    key = (root, pkg)
+    if key in _IMPORT_CACHE:
+        return _IMPORT_CACHE[key]
+    found = False
+    try:
+        import re as _re2
+        pat = _re2.compile(r"^\s*(?:import\s+" + _re.escape(pkg) + r"\b|from\s+" + _re.escape(pkg) + r"(?:\.[A-Za-z0-9_]+)*\s+import\b)", _re.M)
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [d for d in dn if d not in {".git", "node_modules", "vendor", ".next", "dist", "build", "out", "coverage", ".venv", "venv", "__pycache__", ".cache"}]
+            for n in fn:
+                if not n.endswith(".py"):
+                    continue
+                fp = os.path.join(dp, n)
+                try:
+                    if os.path.getsize(fp) > 2 * 1024 * 1024:
+                        continue
+                    if pat.search(open(fp, "r", encoding="utf-8", errors="replace").read()):
+                        found = True; break
+                except OSError:
+                    continue
+            if found:
+                break
+    except Exception:
+        found = False
+    _IMPORT_CACHE[key] = found
+    return found
+
+
+def make_finding(root, target, v):
+    pkg = v.get("PkgName") or "unknown"
+    installed = v.get("InstalledVersion") or "?"
+    vid = v.get("VulnerabilityID") or "ADVISORY"
+    fixed = v.get("FixedVersion")
+    sev = (v.get("Severity") or "LOW").lower()
+    if sev not in ("critical", "high", "medium", "low"):
+        sev = "low"
+    cwe = norm_cwe(v.get("CweIDs"))
+    title_raw = v.get("Title") or (pkg + " " + vid)
+    title = ("%s %s (%s): %s" % (pkg, installed, vid, title_raw))[:180]
+    rel = target.replace("\\", "/").lstrip("./")
+    full = os.path.join(root, rel)
+    if not os.path.isfile(full):
+        # Sometimes Target is only a basename; search under the root
+        cands = glob.glob(os.path.join(root, "**", os.path.basename(rel)), recursive=True)
+        if cands:
+            full = cands[0]
+            rel = os.path.relpath(full, root).replace("\\", "/")
+    res = find_pkg_lines(full, pkg, installed)
+    if res:
+        lines, start, end = res
+        evidence = "\n".join(lines[start - 1:end])
+    else:
+        start = end = 1
+        evidence = rel
+    if len(evidence) > 6000:
+        evidence = evidence[:6000]
+    # Ensure the evidence line matches the source
+    desc = (v.get("Description") or "").strip()
+    cvss = v.get("CVSS") or {}
+    cvss_bits = []
+    for src, d in cvss.items():
+        if isinstance(d, dict) and d.get("V3Score") is not None:
+            cvss_bits.append("%s CVSS %s" % (src, d.get("V3Score")))
+    cvss_s = ", ".join(cvss_bits)
+    summary = ("Package %s version %s is affected by %s (installed %s%s). Source: %s. %s" % (
+        pkg, installed, vid, installed, (", fixed in " + fixed) if fixed else ", no fixed version",
+        v.get("PrimaryURL") or "Trivy", sel_text := (cvss_s)
+    ))
+    # Include the description in the summary as well (max 5000)
+    if desc:
+        summary = (summary + "\n\n" + desc)[:5000]
+    else:
+        summary = summary[:5000]
+    # Direct or transitive? (direct if the package name appears in pyproject.toml in the same directory)
+    direct = "unknown"
+    try:
+        pyproj = os.path.join(os.path.dirname(full), "pyproject.toml")
+        if os.path.isfile(pyproj):
+            ptxt = open(pyproj, "r", encoding="utf-8", errors="replace").read().lower()
+            direct = "direct" if re.search(r'(^|[^a-z0-9_-])' + re.escape(pkg.lower()) + r'([^a-z0-9_-]|$)', ptxt) else "transitive"
+    except OSError:
+        pass
+    area = "Trivy SCA advisory for %s reported at %s: %s; affected package %s@%s (%s dependency); imported in source: %s; fixed=%s; PrimaryURL=%s; CVSS=%s; lockfile=%s" % (
+        vid, rel, v.get("Title") or vid, pkg, installed, direct, ("yes" if imported_in_repo(root, pkg) else "no"), fixed or "none", v.get("PrimaryURL") or "-", cvss_s or "-", rel
+    )
+    impact = ("Known security vulnerability in the dependency chain (%s): %s. Affected package: %s@%s (%s)." % (
+        vid, title_raw[:400], pkg, installed, ",".join(v.get("CweIDs") or [cwe])
+    ))[:3000]
+    if fixed:
+        remediation = ("Upgrade package %s to at least version %s and update the lockfile (e.g. `uv lock --upgrade-package %s` / `npm update %s`). Advisory: %s" % (
+            pkg, fixed, pkg, pkg, v.get("PrimaryURL") or "-"
+        ))[:5000]
+    else:
+        remediation = ("No fixed version has been published for this advisory; remove/replace the package or apply mitigation and track the advisory. Advisory: %s" % (
+            v.get("PrimaryURL") or "-"
+        ))[:5000]
+    fid = hashlib.sha256(("%s\x00%s\x00%s\x00%s" % (rel, cwe, evidence, vid)).encode("utf-8")).hexdigest()[:12]
+    return {
+        "id": fid,
+        "title": title,
+        "severity": sev,
+        "cwe": cwe,
+        "file": rel,
+        "line": start,
+        "endLine": end,
+        "summary": summary,
+        "evidence": evidence,
+        "dataFlow": area[:5000],
+        "impact": impact,
+        "remediation": remediation,
+        "validation": "validated",
+        "validationReason": "Trivy SCA: %s, %s@%s, severity=%s, fixed=%s, PrimaryURL=%s" % (
+            vid, pkg, installed, sev, fixed or "none", v.get("PrimaryURL") or "-"
+        ),
+    }
+
+
+def enrich_scan(path, scan, st, refresh=False):
+    sid = scan.get("id") or os.path.splitext(os.path.basename(path))[0]
+    root = scan.get("root")
+    if not root or not os.path.isdir(root):
+        log("SKIP %s: root not found (%s)" % (sid, root))
+        return False
+    if st.get(sid, {}).get("done") and not refresh:
+        return False
+    t0 = time.time()
+    tmp = os.path.join("/tmp", "trivy-%s.json" % sid)
+    try:
+        r = subprocess.run([TRIVY, "fs", "--scanners", "vuln", "--format", "json", "--quiet", "--output", tmp, root],
+                           capture_output=True, text=True, timeout=600)
+    except Exception as e:
+        log("TRIVY_ERR %s: %r" % (sid, e))
+        return False
+    if r.returncode != 0:
+        log("TRIVY_FAIL %s rc=%s err=%s" % (sid, r.returncode, (r.stderr or "")[:300].replace("\n", " ")))
+        return False
+    try:
+        trivy = json.load(open(tmp, "r", encoding="utf-8"))
+    except Exception as e:
+        log("TRIVY_PARSE_FAIL %s: %r" % (sid, e))
+        return False
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    existing_ids = set(f.get("id") for f in scan.get("findings", []))
+    new_findings = []
+    n_vulns = 0
+    for result in trivy.get("Results", []) or []:
+        target = result.get("Target") or ""
+        for v in result.get("Vulnerabilities") or []:
+            n_vulns += 1
+            try:
+                f = make_finding(root, target, v)
+            except Exception as e:
+                log("FINDING_ERR %s %s: %r" % (sid, v.get("VulnerabilityID"), e))
+                continue
+            if f["id"] in existing_ids:
+                continue
+            existing_ids.add(f["id"])
+            new_findings.append(f)
+    new_map = {f["id"]: f for f in new_findings}
+    # Re-read the report before writing (state may have changed)
+    try:
+        fresh = json.load(open(path, "r", encoding="utf-8"))
+    except Exception:
+        return False
+    if fresh.get("state") != "complete":
+        return False
+    fresh_ids = set(f.get("id") for f in fresh.get("findings", []))
+    updated = 0
+    fl = fresh.setdefault("findings", [])
+    for i, f in enumerate(fl):
+        nf = new_map.get(f.get("id"))
+        if nf and (f.get("dataFlow") != nf.get("dataFlow") or f.get("summary") != nf.get("summary") or f.get("validationReason") != nf.get("validationReason")):
+            fl[i] = nf; updated += 1
+    added = [f for f in new_findings if f["id"] not in fresh_ids]
+    if not added and not updated:
+        log("SCA %s: no new/updated findings (trivy vulns=%d, %.1fs)" % (sid, n_vulns, time.time() - t0))
+        st.setdefault(sid, {})
+        st[sid]["done"] = True; st[sid]["vulns"] = n_vulns; st[sid]["added"] = 0
+        st[sid]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        return True
+    fresh.setdefault("findings", []).extend(added)
+    events = fresh.setdefault("events", [])
+    events.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                   "message": "sca-enrich: %d Trivy dependency findings added" % len(added)})
+    if len(events) > 300:
+        fresh["events"] = events[-300:]
+    fd, tmpp = tempfile_mkstemp(path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(fresh, f, ensure_ascii=False, separators=(",", ":"))
+        os.chmod(tmpp, 0o600)
+        os.replace(tmpp, path)
+    except Exception:
+        try: os.unlink(tmpp)
+        except OSError: pass
+        raise
+    log("SCA %s: %d new, %d updated Trivy findings (trivy vulns=%d, %.1fs)" % (sid, len(added), updated, n_vulns, time.time() - t0))
+    st.setdefault(sid, {})
+    st[sid]["done"] = True
+    st[sid]["vulns"] = n_vulns
+    st[sid]["added"] = len(added); st[sid]["updated"] = updated
+    st[sid]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    return True
+
+
+def tempfile_mkstemp(path):
+    import tempfile
+    directory = os.path.dirname(path) or "."
+    return tempfile.mkstemp(prefix=".sca.", suffix=".tmp", dir=directory)
+
+
+def main():
+    refresh = "--refresh" in sys.argv
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    only = args[0] if args else None
+    lockf = open(LOCK, "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    st = load_state()
+    changed = False
+    try:
+        files = sorted(glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json")))
+        for path in files:
+            if only and only not in os.path.basename(path):
+                continue
+            try:
+                scan = json.load(open(path, "r", encoding="utf-8"))
+            except Exception:
+                continue
+            sid = scan.get("id") or os.path.splitext(os.path.basename(path))[0]
+            if scan.get("state") != "complete":
+                continue
+            if st.get(sid, {}).get("done"):
+                continue
+            try:
+                if enrich_scan(path, scan, st, refresh):
+                    changed = True
+            except Exception as e:
+                log("ENRICH_ERR %s: %r" % (sid, e))
+                continue
+            save_state(st)
+        if changed:
+            save_state(st)
+    finally:
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lockf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

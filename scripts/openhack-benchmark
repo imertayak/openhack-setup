@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""OpenHack scan quality summary report (generic).
+
+Usage: openhack-benchmark <scan-id>
+Output: Markdown summary + JSON (~/.openhack/benchmarks/<scan-id>.json)
+"""
+import glob, json, os, sys, time
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+BENCH_DIR = os.path.join(OH_HOME, "benchmarks")
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: openhack-benchmark <scan-id>"); return 2
+    sid = sys.argv[1]
+    paths = [p for p in glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json")) if sid in os.path.basename(p)]
+    if not paths:
+        print("Scan not found:", sid); return 1
+    s = json.load(open(paths[0], "r", encoding="utf-8"))
+    sid = s.get("id") or sid
+    findings = s.get("findings", [])
+    inv = s.get("inventory") or {}
+    sev = {}
+    for f in findings:
+        k = (f.get("severity") or "unknown").lower(); sev[k] = sev.get(k, 0) + 1
+    val = {}
+    for f in findings:
+        k = f.get("validation") or "unknown"; val[k] = val.get(k, 0) + 1
+    det_prefix = ("Trivy SCA", "Trivy config", "gitleaks", "static-rule", "semgrep rule", "codesec")
+    det = [f for f in findings if (f.get("validationReason") or "").startswith(det_prefix)]
+    merged = sum(len(f.get("duplicateReports") or []) for f in findings)
+    rejected = []
+    for sub in ("rejected", "quarantine"):
+        p = os.path.join(OH_HOME, sub, sid + ".json")
+        if os.path.isfile(p):
+            try: rejected += json.load(open(p))
+            except Exception: pass
+    suppressed = []
+    p = os.path.join(OH_HOME, "suppressed", sid + ".json")
+    if os.path.isfile(p):
+        try: suppressed = json.load(open(p))
+        except Exception: pass
+    total = len(findings)
+    golden = [
+        {"name": "Scan completed (complete/partial)", "passed": s.get("state") in ("complete", "partial")},
+        {"name": "Snapshot complete (limited=false)", "passed": inv.get("limited") is False},
+        {"name": "At least 1 finding", "passed": total > 0},
+    ]
+    metrics = {
+        "scan_id": sid, "project": s.get("project"), "state": s.get("state"), "phase": s.get("phase"),
+        "error": s.get("error"), "inventory_limited": inv.get("limited"), "omissions": len(inv.get("omissions") or []),
+        "findings_total": total, "severity": sev, "validation": val, "deterministic_findings": len(det),
+        "duplicates_merged": merged, "rejected_removed": len(rejected), "suppressed": len(suppressed),
+        "low_ratio": round(sev.get("low", 0) / total, 3) if total else 0,
+        "uncertain_ratio": round(val.get("uncertain", 0) / total, 3) if total else 0,
+        "golden_passed": sum(1 for g in golden if g["passed"]), "golden_total": len(golden),
+        "usage": s.get("usage"), "startedAt": s.get("startedAt"), "finishedAt": s.get("finishedAt"),
+        "golden": golden,
+    }
+    os.makedirs(BENCH_DIR, exist_ok=True)
+    try: os.chmod(BENCH_DIR, 0o700)
+    except OSError: pass
+    outp = os.path.join(BENCH_DIR, sid + ".json")
+    json.dump(metrics, open(outp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print("# OpenHack Benchmark — %s" % sid)
+    print("\n- Project: **%s** | State: **%s** | Snapshot limited: %s | Findings: **%d**" % (metrics["project"], metrics["state"], metrics["inventory_limited"], total))
+    print("- Severity: Critical %d, High %d, Medium %d, Low %d" % (sev.get("critical", 0), sev.get("high", 0), sev.get("medium", 0), sev.get("low", 0)))
+    print("- Deterministic: %d | Duplicates merged: %d | Rejected/quarantine: %d | Suppressed: %d" % (len(det), merged, len(rejected), len(suppressed)))
+    print("- Validation: validated %d, uncertain %d | Low ratio: %.1f%%" % (val.get("validated", 0), val.get("uncertain", 0), metrics["low_ratio"] * 100))
+    print("\n| Check | Result |\n|---|---|")
+    for g in golden:
+        print("| %s | %s |" % (g["name"], "✅" if g["passed"] else "❌"))
+    print("\nBenchmark JSON: %s" % outp)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

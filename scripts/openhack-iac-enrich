@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Adds Trivy config (IaC/Dockerfile/OpenShift/K8s) findings to OpenHack reports and generates an SBOM.
+
+Usage: openhack-iac-enrich <scan-id> | --auto
+SBOM: ~/.openhack/sbom/<scan-id>.cdx.json (CycloneDX)
+"""
+import fcntl, glob, hashlib, json, os, shutil, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+LOG = os.path.join(OH_HOME, "iac-enrich.log")
+LOCK = os.path.join(OH_HOME, "iac-enrich.lock")
+STATE = os.path.join(OH_HOME, "iac-enrich-state.json")
+SBOM_DIR = os.path.join(OH_HOME, "sbom")
+TRIVY = os.environ.get("TRIVY_BIN") or shutil.which("trivy") or next((x for x in (os.path.expanduser("~/.local/bin/trivy"), "/usr/local/bin/trivy", "/usr/bin/trivy") if os.path.isfile(x)), "trivy")
+
+CWE_MAP = {
+    "DS002": "CWE-250", "DS001": "CWE-494", "DS026": "CWE-1104", "DS003": "CWE-1104",
+    "DS005": "CWE-78", "DS006": "CWE-78", "DS013": "CWE-250", "DS015": "CWE-250",
+    "KSV": "CWE-250", "AVD": "CWE-1188",
+}
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load(p, d):
+    try:
+        return json.load(open(p, "r", encoding="utf-8"))
+    except Exception:
+        return d
+
+
+def save(p, obj):
+    tmp = p + ".tmp"
+    json.dump(obj, open(tmp, "w", encoding="utf-8"), indent=2, sort_keys=True)
+    try: os.chmod(tmp, 0o600)
+    except OSError: pass
+    os.replace(tmp, p)
+
+
+def cwe_for(check_id, m):
+    for k, v in CWE_MAP.items():
+        if str(check_id or "").startswith(k):
+            return v
+    cwes = m.get("CweIDs") or []
+    if cwes:
+        import re
+        mm = re.search(r"CWE-(\d+)", cwes[0], re.I)
+        if mm:
+            return "CWE-" + mm.group(1)
+    return "CWE-1188"
+
+
+def find_lines(root, target, start, end):
+    rel = (target or "").replace("\\", "/").lstrip("./")
+    full = os.path.join(root, rel)
+    if not os.path.isfile(full):
+        # Search by basename
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [d for d in dn if d not in {".git", "node_modules", "vendor", "dist", "build"}]
+            if rel.split("/")[-1] in fn:
+                full = os.path.join(dp, rel.split("/")[-1]); rel = os.path.relpath(full, root).replace("\\", "/"); break
+    try:
+        lines = open(full, "r", encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return rel, max(1, start or 1), max(1, start or 1), rel
+    start = int(start or 1)
+    end = int(end or start)
+    if start < 1 or start > len(lines):
+        start = 1; end = 1
+    end = max(start, min(len(lines), end))
+    return rel, start, end, "\n".join(lines[start - 1:end])[:6000]
+
+
+def enrich(path, st, sid_only=None):
+    scan = json.load(open(path, "r", encoding="utf-8"))
+    sid = scan.get("id") or os.path.splitext(os.path.basename(path))[0]
+    if scan.get("state") != "complete":
+        return False
+    if st.get(sid, {}).get("done"):
+        return False
+    root = scan.get("root") or ""
+    if not os.path.isdir(root):
+        return False
+    # SBOM (once)
+    try:
+        os.makedirs(SBOM_DIR, exist_ok=True)
+        try: os.chmod(SBOM_DIR, 0o700)
+        except OSError: pass
+        sbom = os.path.join(SBOM_DIR, sid + ".cdx.json")
+        if not os.path.exists(sbom):
+            r = subprocess.run([TRIVY, "fs", "--format", "cyclonedx", "--quiet", "--output", sbom, root], capture_output=True, text=True, timeout=600)
+            log("SBOM %s: rc=%s exists=%s" % (sid, r.returncode, os.path.exists(sbom)))
+    except Exception as e:
+        log("SBOM_ERR %s: %r" % (sid, e))
+    # IaC misconfiguration
+    fd, tmp = tempfile.mkstemp(prefix="trivycfg-", suffix=".json", dir="/tmp"); os.close(fd)
+    try:
+        r = subprocess.run([TRIVY, "config", "--format", "json", "--quiet", "--output", tmp, root], capture_output=True, text=True, timeout=300)
+        if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            log("IAC %s: trivy config rc=%s err=%s" % (sid, r.returncode, (r.stderr or "")[:200]))
+            st[sid] = {"done": True, "added": 0, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+            return True
+        data = json.load(open(tmp, "r", encoding="utf-8"))
+    except Exception as e:
+        log("IAC_ERR %s: %r" % (sid, e))
+        return False
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+    findings = scan.get("findings", [])
+    existing_ids = set(f.get("id") for f in findings)
+    added = []
+    for res in data.get("Results", []) or []:
+        target = res.get("Target") or ""
+        for m in res.get("Misconfigurations") or []:
+            sev = (m.get("Severity") or "MEDIUM").upper()
+            if sev not in ("CRITICAL", "HIGH", "MEDIUM"):
+                continue
+            cause = m.get("CauseMetadata") or {}
+            rel, start, end, ev = find_lines(root, target, cause.get("StartLine"), cause.get("EndLine"))
+            check_id = m.get("ID") or m.get("AVDID") or "TRIVY-CONFIG"
+            cwe = cwe_for(check_id, m)
+            title = ("Trivy config %s: %s" % (check_id, m.get("Title") or m.get("Message") or "misconfiguration"))[:180]
+            # dedupe same file/line close
+            dup = False
+            for f in findings:
+                if f.get("file") == rel and abs(int(f.get("line") or 0) - start) <= 3:
+                    dup = True; break
+            if dup:
+                continue
+            fid = hashlib.sha256(("%s\x00%s\x00%s\x00%s" % (rel, cwe, ev, check_id)).encode()).hexdigest()[:12]
+            if fid in existing_ids:
+                continue
+            existing_ids.add(fid)
+            desc = (m.get("Description") or m.get("Message") or "").strip()
+            resolution = (m.get("Resolution") or "").strip()
+            summary = (("%s — %s (%s @ %s:%d). " % (check_id, m.get("Title") or m.get("Message") or "", target, rel, start)) + desc)[:5000]
+            added.append({
+                "id": fid, "title": title,
+                "severity": {"CRITICAL": "critical", "HIGH": "high", "MEDIUM": "medium"}[sev],
+                "cwe": cwe, "file": rel, "line": start, "endLine": end,
+                "summary": summary, "evidence": ev or rel,
+                "dataFlow": "IaC/config file %s -> Trivy config check %s -> misconfiguration (%s)" % (rel, check_id, m.get("ID") or ""),
+                "impact": ("Configuration/IaC misconfiguration (%s): %s" % (check_id, (m.get("Title") or "")))[:3000],
+                "remediation": (resolution or "Fix the configuration according to the Trivy config recommendation; use least privilege and secure defaults.")[:5000],
+                "validation": "validated",
+                "validationReason": "Trivy config: %s (%s) severity=%s; deterministic IaC misconfiguration check" % (check_id, m.get("AVDID") or "-", sev),
+            })
+    if added:
+        fresh = json.load(open(path, "r", encoding="utf-8"))
+        if fresh.get("state") == "complete":
+            fresh.setdefault("findings", []).extend(added)
+            evs = list(fresh.get("events", []))
+            evs.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "message": "iac-enrich: %d Trivy config findings added" % len(added)})
+            if len(evs) > 300: evs = evs[-300:]
+            fresh["events"] = evs
+            fd, tmp2 = tempfile.mkstemp(prefix=".iac.", suffix=".tmp", dir=os.path.dirname(path) or ".")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(fresh, fh, ensure_ascii=False, separators=(",", ":"))
+                os.chmod(tmp2, 0o600); os.replace(tmp2, path)
+            except Exception:
+                try: os.unlink(tmp2)
+                except OSError: pass
+                raise
+    log("IAC %s: %d findings added" % (sid, len(added)))
+    st[sid] = {"done": True, "added": len(added), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    return True
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    only = args[0] if args else None
+    lockf = open(LOCK, "w")
+    try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError: return 0
+    st = load(STATE, {})
+    try:
+        for p in sorted(glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json"))):
+            if only and only not in os.path.basename(p): continue
+            try:
+                enrich(p, st)
+                save(STATE, st)
+            except Exception as e:
+                log("ENRICH_ERR %s: %r" % (p, e))
+    finally:
+        try: fcntl.flock(lockf, fcntl.LOCK_UN)
+        except OSError: pass
+        lockf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

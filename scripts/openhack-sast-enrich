@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Adds Semgrep local rule findings to OpenHack reports (deterministic SAST).
+
+Usage: openhack-sast-enrich <scan-id> | --auto
+Rules: ~/.openhack/semgrep-rules.yml ; Semgrep venv: ~/.local/share/openhack-semgrep
+"""
+import fcntl, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+LOG = os.path.join(OH_HOME, "sast-enrich.log")
+LOCK = os.path.join(OH_HOME, "sast-enrich.lock")
+STATE = os.path.join(OH_HOME, "sast-enrich-state.json")
+RULES = os.path.join(OH_HOME, "semgrep-rules.yml")
+SEMGREP = os.environ.get("SEMGREP_BIN") or next((x for x in (os.path.expanduser("~/.local/share/openhack-semgrep/bin/semgrep"), shutil.which("semgrep") or "") if x and os.path.isfile(x)), "")
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load(p, d):
+    try:
+        return json.load(open(p, "r", encoding="utf-8"))
+    except Exception:
+        return d
+
+
+def save(p, obj):
+    tmp = p + ".tmp"
+    json.dump(obj, open(tmp, "w", encoding="utf-8"), indent=2, sort_keys=True)
+    try: os.chmod(tmp, 0o600)
+    except OSError: pass
+    os.replace(tmp, p)
+
+
+def cwe_of(meta):
+    cwes = (meta or {}).get("cwe") or []
+    if isinstance(cwes, str):
+        cwes = [cwes]
+    for c in cwes:
+        m = re.search(r"CWE-(\d+)", str(c), re.I)
+        if m:
+            return "CWE-" + m.group(1)
+    return "CWE-1188"
+
+
+def enrich(path, st):
+    scan = json.load(open(path, "r", encoding="utf-8"))
+    sid = scan.get("id") or os.path.splitext(os.path.basename(path))[0]
+    if scan.get("state") != "complete" or st.get(sid, {}).get("done"):
+        return False
+    root = scan.get("root") or ""
+    if not (os.path.isdir(root) and os.path.isfile(RULES) and os.path.isfile(SEMGREP)):
+        st[sid] = {"done": True, "added": 0, "reason": "semgrep/rules not found", "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        return True
+    fd, tmp = tempfile.mkstemp(prefix="semgrep-", suffix=".json", dir="/tmp"); os.close(fd)
+    try:
+        env = dict(os.environ, SEMGREP_SEND_METRICS="off", SEMGREP_ENABLE_VERSION_CHECK="0")
+        r = subprocess.run([SEMGREP, "scan", "--config", RULES, "--metrics=off", "--disable-version-check", "--quiet", "--json", "--output", tmp, root],
+                           capture_output=True, text=True, timeout=300, env=env)
+        if r.returncode not in (0, 1) or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            log("SAST %s: semgrep rc=%s err=%s" % (sid, r.returncode, (r.stderr or r.stdout or "")[:200]))
+            st[sid] = {"done": True, "added": 0, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+            return True
+        data = json.load(open(tmp, "r", encoding="utf-8"))
+    except Exception as e:
+        log("SAST_ERR %s: %r" % (sid, e))
+        return False
+    finally:
+        try: os.unlink(tmp)
+        except OSError: pass
+    findings = scan.get("findings", [])
+    existing_ids = set(f.get("id") for f in findings)
+    added = []
+    for res in data.get("results", []) or []:
+        rel = res.get("path") or ""
+        if rel.startswith(root):
+            rel = os.path.relpath(rel, root).replace("\\", "/")
+        if rel.startswith(".."):
+            continue
+        start = int((res.get("start") or {}).get("line") or 1)
+        end = int((res.get("end") or {}).get("line") or start)
+        cid = (res.get("check_id") or "semgrep-rule").split(".")[-1]
+        extra = res.get("extra") or {}
+        sev = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}.get(str(extra.get("severity", "WARNING")).upper(), "medium")
+        cwe = cwe_of(extra.get("metadata"))
+        msg = extra.get("message") or cid
+        try:
+            lines = open(os.path.join(root, rel), "r", encoding="utf-8", errors="replace").read().splitlines()
+            ev = "\n".join(lines[max(0, start - 1):min(len(lines), end)])[:6000]
+        except OSError:
+            ev = rel
+        dup = False
+        for f in findings:
+            if f.get("file") == rel and abs(int(f.get("line") or 0) - start) <= 3:
+                dup = True; break
+        if dup:
+            continue
+        fid = hashlib.sha256(("%s\x00%s\x00%s\x00%s" % (rel, cwe, ev, cid)).encode()).hexdigest()[:12]
+        if fid in existing_ids:
+            continue
+        existing_ids.add(fid)
+        title = ("Semgrep %s: %s" % (cid, msg))[:180]
+        added.append({
+            "id": fid, "title": title, "severity": sev, "cwe": cwe,
+            "file": rel, "line": start, "endLine": max(start, end),
+            "summary": ("Semgrep rule `%s` matched this code snippet. %s" % (cid, msg))[:5000],
+            "evidence": ev, "dataFlow": "Semgrep pattern match: rule %s at %s:%d-%d" % (cid, rel, start, end),
+            "impact": ("Static rule match: %s" % msg)[:3000],
+            "remediation": "Replace the insecure API/pattern flagged by the rule with a safe alternative or add validation/escaping; verify the finding in source context.",
+            "validation": "uncertain", "validationReason": "semgrep rule %s (deterministic pattern match; triage required)" % cid,
+        })
+    if added:
+        fresh = json.load(open(path, "r", encoding="utf-8"))
+        if fresh.get("state") == "complete":
+            fresh.setdefault("findings", []).extend(added)
+            evs = list(fresh.get("events", []))
+            evs.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "message": "sast-enrich: %d Semgrep findings added" % len(added)})
+            if len(evs) > 300: evs = evs[-300:]
+            fresh["events"] = evs
+            fd2, tmp2 = tempfile.mkstemp(prefix=".sast.", suffix=".tmp", dir=os.path.dirname(path) or ".")
+            try:
+                with os.fdopen(fd2, "w", encoding="utf-8") as fh:
+                    json.dump(fresh, fh, ensure_ascii=False, separators=(",", ":"))
+                os.chmod(tmp2, 0o600); os.replace(tmp2, path)
+            except Exception:
+                try: os.unlink(tmp2)
+                except OSError: pass
+                raise
+    log("SAST %s: %d Semgrep findings added" % (sid, len(added)))
+    st[sid] = {"done": True, "added": len(added), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    return True
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    only = args[0] if args else None
+    lockf = open(LOCK, "w")
+    try: fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError: return 0
+    st = load(STATE, {})
+    try:
+        for p in sorted(glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json"))):
+            if only and only not in os.path.basename(p): continue
+            try:
+                enrich(p, st); save(STATE, st)
+            except Exception as e:
+                log("ERR %s: %r" % (p, e))
+    finally:
+        try: fcntl.flock(lockf, fcntl.LOCK_UN)
+        except OSError: pass
+        lockf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

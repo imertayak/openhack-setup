@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Mark an OpenHack finding as FP/suppressed: openhack-suppress <scan-id>:<finding-id> [note]"""
+import glob, json, os, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+SUPPRESS = os.path.join(OH_HOME, "suppressions.json")
+
+def main():
+    if len(sys.argv) < 2 or ":" not in sys.argv[1]:
+        print("Usage: openhack-suppress <scan-id>:<finding-id> [note]")
+        return 2
+    sid, fid = sys.argv[1].split(":", 1)
+    note = sys.argv[2] if len(sys.argv) > 2 else ""
+    paths = glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", sid + ".json"))
+    if not paths:
+        print("Scan not found:", sid); return 1
+    scan = json.load(open(paths[0], encoding="utf-8"))
+    f = next((x for x in scan.get("findings", []) if x.get("id") == fid), None)
+    if not f:
+        print("Finding not found:", fid, "(scan %s)" % sid); return 1
+    try:
+        sups = json.load(open(SUPPRESS, encoding="utf-8"))
+    except Exception:
+        sups = []
+    if isinstance(sups, dict):
+        sups = sups.get("suppressions", [])
+    rec = {"file": f.get("file"), "cwe": f.get("cwe"), "title": f.get("title"), "note": note,
+           "from_scan": sid, "from_id": fid, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if not any(s.get("file") == rec["file"] and s.get("cwe") == rec["cwe"] and s.get("title") == rec["title"] for s in sups):
+        sups.append(rec)
+    tmp = SUPPRESS + ".tmp"
+    json.dump(sups, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SUPPRESS)
+    print("Suppression added:", rec["file"], "|", rec["cwe"], "|", rec["title"])
+    # run finalize immediately
+    try:
+        subprocess.run([os.path.expanduser("~/.local/bin/openhack-finalize")], timeout=120)
+    except Exception:
+        pass
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

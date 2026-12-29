@@ -1,0 +1,57 @@
+rules:
+  - id: oh-python-requests-verify-false
+    languages: [python]
+    severity: WARNING
+    message: "TLS verification is disabled in requests call (verify=False) — CWE-295"
+    metadata: {cwe: ["CWE-295: Improper Certificate Validation"]}
+    pattern: requests.$METHOD($...A, verify=False, $...B)
+  - id: oh-python-subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: "shell=True in subprocess call — command injection risk (CWE-78)"
+    metadata: {cwe: ["CWE-78: Improper Neutralization of Special Elements used in an OS Command"]}
+    pattern: subprocess.$FUNC($...A, shell=True, $...B)
+  - id: oh-python-os-system
+    languages: [python]
+    severity: WARNING
+    message: "os.system() usage — command injection risk (CWE-78)"
+    metadata: {cwe: ["CWE-78: Improper Neutralization of Special Elements used in an OS Command"]}
+    pattern: os.system($CMD)
+  - id: oh-python-eval-exec
+    languages: [python]
+    severity: WARNING
+    message: "eval/exec usage — code injection risk (CWE-95)"
+    metadata: {cwe: ["CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"]}
+    pattern-either:
+      - pattern: eval($X)
+      - pattern: exec($X)
+  - id: oh-python-yaml-load-unsafe
+    languages: [python]
+    severity: WARNING
+    message: "yaml.load used without a Loader — unsafe deserialization (CWE-502)"
+    metadata: {cwe: ["CWE-502: Deserialization of Untrusted Data"]}
+    patterns:
+      - pattern: yaml.load($X)
+      - pattern-not: yaml.load($X, Loader=$L)
+      - pattern-not: yaml.load($X, Loader=$L, $...REST)
+  - id: oh-python-flask-debug
+    languages: [python]
+    severity: WARNING
+    message: "Flask started with debug=True (CWE-489)"
+    metadata: {cwe: ["CWE-489: Active Debug Code"]}
+    pattern: $APP.run($...A, debug=True, $...B)
+  - id: oh-java-csrf-disabled
+    languages: [java]
+    severity: WARNING
+    message: "Spring Security CSRF protection disabled (CWE-352)"
+    metadata: {cwe: ["CWE-352: Cross-Site Request Forgery (CSRF)"]}
+    pattern-either:
+      - pattern: $HTTP.csrf().disable()
+      - pattern: $HTTP.csrf($C -> $C.disable())
+      - pattern: $HTTP.csrf(csrf -> csrf.disable())
+  - id: oh-java-permit-all
+    languages: [java]
+    severity: WARNING
+    message: "Spring Security permitAll() — unauthenticated access (CWE-862)"
+    metadata: {cwe: ["CWE-862: Missing Authorization"]}
+    pattern: $A.permitAll()

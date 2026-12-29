@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Generate safe reproducer/regression test drafts for validated Critical/High findings.
+
+Usage: openhack-repro <scan-id> [--workers 3] [--include-medium]
+Output: ~/.openhack/repros/<scan-id>/<finding-id>.md
+Note: Generated content is a defensive test/PoC draft with placeholders; it does not send requests to real systems.
+"""
+import argparse, concurrent.futures, glob, json, os, re, sys, time, urllib.request, urllib.error
+
+HOME = os.path.expanduser("~")
+OH_HOME = os.environ.get("OPENHACK_HOME", os.path.join(HOME, ".openhack"))
+LOG = os.path.join(OH_HOME, "repro.log")
+OUT_DIR = os.path.join(OH_HOME, "repros")
+SETTINGS = os.path.join(OH_HOME, "settings.json")
+CREDS = os.path.join(OH_HOME, "credentials.json")
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f: f.write(line + "\n")
+    except OSError: pass
+
+
+def load(p, d):
+    try: return json.load(open(p, "r", encoding="utf-8"))
+    except Exception: return d
+
+
+def endpoint():
+    url = key = model = ""
+    try:
+        s = load(SETTINGS, {}); c = load(CREDS, {})
+        prov = s.get("provider") or ""
+        if prov.startswith("custom:"):
+            eid = prov.split(":", 1)[1]
+            for ep in s.get("customEndpoints", []) or []:
+                if ep.get("id") == eid:
+                    url = ep.get("baseUrl") or ""
+                    key = c.get(prov, "") or ""
+                    model = (s.get("models") or {}).get(prov, "") or ""
+                    break
+    except Exception:
+        pass
+    url = os.environ.get("SCAN_LLM_URL") or os.environ.get("OPENHACK_SCAN_URL") or url
+    key = os.environ.get("SCAN_LLM_TOKEN") or os.environ.get("OPENHACK_SCAN_TOKEN") or key
+    model = os.environ.get("SCAN_LLM_MODEL") or os.environ.get("OPENHACK_SCAN_MODEL") or model
+    if not (url and key and model):
+        return None, None, None
+    return url.rstrip("/"), key, model
+
+
+def ask(url, key, model, prompt, max_tokens=4000):
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens}
+    req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode("utf-8"),
+                                 headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=240) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            ch = (d.get("choices") or [{}])[0]
+            msg = ch.get("message") or {}
+            content = msg.get("content")
+            if not content and ch.get("finish_reason") == "length" and max_tokens < 8000:
+                return ask(url, key, model, prompt, 8000)
+            if content and content.strip():
+                return content.strip()
+            return None
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(2 ** attempt + 1); continue
+            return None
+        except Exception:
+            if attempt < 2:
+                time.sleep(2 ** attempt + 1); continue
+            return None
+    return None
+
+
+def make_prompt(f):
+    fm = {k: f.get(k) for k in ("id", "title", "severity", "cwe", "file", "line", "endLine", "summary", "dataFlow", "impact", "remediation", "validationReason")}
+    return """You are helping a defensive security team write a SAFE reproducer / regression test for a validated finding in their own codebase.
+
+FINDING (JSON):
+""" + json.dumps(fm, ensure_ascii=False, indent=1)[:7000] + """
+
+Write a concise Markdown document with:
+1. `## Summary` — 2-3 sentences: what the defect is and the vulnerable vs fixed behavior.
+2. `## Safe Repro / Regression Test` — a minimal, NON-DESTRUCTIVE test approach (pytest/unittest snippet or curl/HTTP request example) that demonstrates the defect or asserts the guard exists. Use placeholders such as BASE_URL, USER_TOKEN, VICTIM_ID, SAFE_ID. Never include real secrets/tokens or real internal hostnames; do not run destructive actions, data modification, persistence, or DoS. For file/SSRF/authz issues prefer a unit test calling the affected function with a benign sentinel path/URL/temp dir outside allowed scope (e.g. ../sentinel, http://127.0.0.1:1/ sentinel) and asserting rejection/denial.
+3. `## Expected Result` — vulnerable behavior vs fixed behavior (how the test fails before fix and passes after).
+4. `## Remediation Checklist` — 2-4 concrete checks for the developer.
+Keep it under ~80 lines. Write in English. Do not invent APIs not present in the finding; if a runtime test is not feasible, give a static/unit-test checklist instead."""
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("scan_id")
+    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--include-medium", action="store_true")
+    a = ap.parse_args()
+    paths = [p for p in glob.glob(os.path.join(OH_HOME, "projects", "*", "scans", "*.json")) if a.scan_id in os.path.basename(p)]
+    if not paths:
+        print("Scan not found"); return 1
+    s = load(paths[0], {})
+    sid = s.get("id") or a.scan_id
+    allowed_sev = {"critical", "high"} | ({"medium"} if a.include_medium else set())
+    cands = [f for f in s.get("findings", []) if f.get("validation") == "validated" and (f.get("severity") or "").lower() in allowed_sev]
+    if not cands:
+        print("No validated Critical/High findings"); return 0
+    outdir = os.path.join(OUT_DIR, sid)
+    os.makedirs(outdir, exist_ok=True)
+    try: os.chmod(OUT_DIR, 0o700)
+    except OSError: pass
+    url, key, model = endpoint()
+    if not (url and key and model):
+        log("Scan LLM is not configured; skipping repro generation.")
+        return 0
+    def one(f):
+        path = os.path.join(outdir, str(f.get("id")) + ".md")
+        if os.path.exists(path) and os.path.getsize(path) > 50:
+            return f.get("id"), "skip"
+        t0 = time.time()
+        txt = ask(url, key, model, make_prompt(f))
+        if not txt:
+            return f.get("id"), "err"
+        header = "# %s\n\n- **Severity:** %s\n- **CWE:** %s\n- **Location:** `%s:%s-%s`\n- **Validation:** %s\n\n---\n\n" % (
+            f.get("title") or "", f.get("severity"), f.get("cwe"), f.get("file"), f.get("line"), f.get("endLine"), f.get("validationReason") or "")
+        open(path, "w", encoding="utf-8").write(header + txt + "\n")
+        try: os.chmod(path, 0o600)
+        except OSError: pass
+        return f.get("id"), "ok %.1fs" % (time.time() - t0)
+    log("REPRO %s: generating drafts for %d validated findings (%s)" % (sid, len(cands), model))
+    ok = err = skip = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as ex:
+        for fid, st in ex.map(one, cands):
+            if st == "err": err += 1
+            elif st == "skip": skip += 1
+            else: ok += 1
+            log("  %s -> %s" % (fid, st))
+    print("REPRO summary: ok=%d skip=%d err=%d dir=%s" % (ok, skip, err, outdir))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
