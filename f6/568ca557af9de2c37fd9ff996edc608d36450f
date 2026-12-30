@@ -1,0 +1,80 @@
+scripts/openhack_active_lib.py
+  s_09059f319e1cc2::t_81d987ec68c476 512-513
+  s_09059f319e1cc2::t_0fdee6914b7186 509-511
+  s_09059f319e1cc2::t_87c62b84b01212 1-508
+scripts/openhack-active-retest
+  s_09059f319e1cc2::t_8e65c436a80803 1-104
+scripts/openhack-active-export
+  s_09059f319e1cc2::t_8e63cfbca0e4a8 272-316
+  s_09059f319e1cc2::t_fccf9054800fcb 269-271
+  s_09059f319e1cc2::t_a65472a638923f 1-268
+scripts/openhack-active-scan
+  s_09059f319e1cc2::t_b8156c0d85ccf4 1-867
+  s_09059f319e1cc2::t_4f32343bac541f 868-870
+  s_09059f319e1cc2::t_853e0b5744ed87 871-936
+  s_09059f319e1cc2::t_1eaffd2e3ecefb 937-939
+  s_09059f319e1cc2::t_f659559605926c 940-1018
+scripts/openhack_blackbox_lib.py
+  s_09059f319e1cc2::t_2a7731c0389cf1 820-822
+  s_09059f319e1cc2::t_06d3600c2624e4 823-972
+  s_09059f319e1cc2::t_a95022b6432707 1-819
+install.sh
+  s_09059f319e1cc2::t_032dc1b85ab41b 235-239
+  s_09059f319e1cc2::t_5afabe6eef5666 244,248-249,266-274,285,290-292,294,337-341
+README.md
+  s_09059f319e1cc2::t_23c497e2327b0c 109,111
+  s_09059f319e1cc2::t_aba1571f1ef339 153-155,192-285
+  s_09059f319e1cc2::t_6b0416eeb3f680 300,302-307
+  s_09059f319e1cc2::t_c7c31a2b990e8a 127,129
+  s_09059f319e1cc2::t_cb6e4a8cd0345a 3,5,11,17-24,39-50
+  s_09059f319e1cc2::t_b585b583c4a02e 67,69
+scripts/openhack-pentest-ctl
+  s_09059f319e1cc2::t_1ace18cadd1a89 284
+  s_09059f319e1cc2::t_752be3fcd6ddde 1-283
+skills/waf-ips-bypass/SKILL.md
+  s_09059f319e1cc2::t_af6301957443ef 1-28
+scripts/openhack-pentest-preflight
+  s_09059f319e1cc2::t_96df7c72750e30 1-261
+skills/api-security/SKILL.md
+  s_09059f319e1cc2::t_5777356a54e7f7 1-32
+skills/evidence-validation/SKILL.md
+  s_09059f319e1cc2::t_c9c6d28e48f451 1-23
+install-deps.sh
+  s_09059f319e1cc2::t_46654a4cf33bf6 138-141,148-151
+scripts/openhack-active-publish
+  s_09059f319e1cc2::t_152aaa4b010856 1-303
+scripts/openhack-pentest-guard
+  s_09059f319e1cc2::t_93da1323c62a35 1-222
+scripts/openhack-results-server
+  s_09059f319e1cc2::t_ba4412328f0a4c 1-209
+skills/sensitive-exposure/SKILL.md
+  s_09059f319e1cc2::t_d4c99000d64d01 1-23
+config/blackbox-paths.txt
+  s_09059f319e1cc2::t_7ed642cf34149d 1-328
+  s_09059f319e1cc2::t_90f504581fbebd 329-331
+  s_09059f319e1cc2::t_67b9c64ffd3590 332-334
+scripts/openhack-pentest-promote
+  s_09059f319e1cc2::t_c3a5ef2e011bf7 225-227
+  s_09059f319e1cc2::t_c714fb79c75189 228-241
+  s_09059f319e1cc2::t_087267b9d0a0da 1-224
+skills/blackbox-web-recon/SKILL.md
+  s_09059f319e1cc2::t_04b388975a1b8d 1-36
+examples/active-scan-workflow.yml.example
+  s_09059f319e1cc2::t_fd8d764cc9fb2d 1-50
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f6568ca557af9de2c37fd9ff996edc608d36450f",
+  "prompts": {},
+  "sessions": {
+    "s_09059f319e1cc2": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d5d644769ffex4RR3AGJdYRUST",
+        "model": "deepseek-v41-flash-1214-b300-agg"
+      },
+      "human_author": "imertayak <i.mertayak@gmail.com>"
+    }
+  }
+}
