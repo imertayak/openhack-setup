@@ -1,0 +1,50 @@
+name: OpenHack Active Scan (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target URL (authorized scope only)"
+        required: true
+      scope:
+        description: "Comma-separated scope hosts (e.g. app.example.test,*.example.test)"
+        required: true
+      profile:
+        description: "safe or standard"
+        default: "safe"
+      engagement:
+        description: "Optional existing OpenHack engagement ID"
+        default: ""
+
+jobs:
+  active-scan:
+    runs-on: [self-hosted, linux]
+    steps:
+      - name: Preflight
+        run: |
+          ~/.local/bin/openhack-pentest-preflight --fix
+      - name: Deterministic DAST
+        env:
+          TARGET: ${{ inputs.target }}
+          SCOPE: ${{ inputs.scope }}
+          PROFILE: ${{ inputs.profile }}
+          ENGAGEMENT: ${{ inputs.engagement }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ENGAGEMENT" ]; then
+            ~/.local/bin/openhack-active-scan --engagement "$ENGAGEMENT" --profile "$PROFILE"
+          else
+            ~/.local/bin/openhack-active-scan --target "$TARGET" --scope "$SCOPE" --profile "$PROFILE"
+          fi
+      - name: Export unified report
+        run: |
+          ~/.local/bin/openhack-active-export --only-latest --json > /tmp/export.json
+          cat /tmp/export.json
+      - name: Upload report artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openhack-active-report
+          path: |
+            ~/.openhack/active-exports/**/openhack-active-report-*.zip
+            ~/.openhack/active-exports/**/report.html
+            ~/.openhack/active-exports/**/report.md

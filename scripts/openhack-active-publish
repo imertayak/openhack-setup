@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Publish deterministic active-scan findings into OpenHack's pentest findings store.
+
+Creates one stable synthetic engagement per target ("Deterministic Active Scan — host") with a
+single run containing the latest deterministic scan's findings, so they appear in the OpenHack
+dashboard Findings page alongside pentest findings.
+
+Usage:
+  openhack-active-publish --auto [--dry-run]
+  openhack-active-publish --scan-dir DIR [--dry-run]
+"""
+import argparse
+import glob
+import json
+import os
+import shutil
+import sys
+import time
+import urllib.parse
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from openhack_active_lib import ACTIVE_DIR, OH_HOME, PENTEST_DIR, load_json, now_iso, save_json
+
+SEV_KEEP = {"critical", "high", "medium", "low"}
+NS = uuid.UUID("6f8c8a6e-2c2d-4f2c-9b1e-5d7c2e8f4a10")
+
+
+def host_of(url):
+    try:
+        return urllib.parse.urlsplit(url).hostname or ""
+    except Exception:
+        return ""
+
+
+def map_finding(f, idx, host):
+    tags = f.get("tags") or []
+    steps = []
+    if f.get("replay"):
+        steps.append("Replay: " + str(f.get("replay")))
+    if f.get("validationReason"):
+        steps.append("Why: " + str(f.get("validationReason")))
+    req = f.get("request") or {}
+    resp = f.get("response") or {}
+    req_lines = []
+    if isinstance(req, dict):
+        if req.get("method") or req.get("url"):
+            req_lines.append("%s %s" % (req.get("method", "GET"), req.get("url", "")))
+        for k, v in (req.get("headers") or {}).items():
+            req_lines.append("%s: %s" % (k, v))
+        if req.get("body"):
+            req_lines.append("")
+            req_lines.append(str(req.get("body")))
+    elif req:
+        req_lines.append(str(req))
+    resp_lines = []
+    if isinstance(resp, dict):
+        if resp.get("status"):
+            resp_lines.append("HTTP %s" % resp.get("status"))
+        for k, v in (resp.get("headers") or {}).items():
+            resp_lines.append("%s: %s" % (k, v))
+        if resp.get("body"):
+            resp_lines.append("")
+            resp_lines.append(str(resp.get("body")))
+    elif resp:
+        resp_lines.append(str(resp))
+    val = (f.get("validation") or "uncertain").lower()
+    poc = {"status": "proven" if val == "validated" else "unproven",
+           "reason": "Deterministic active scan check: " + str(f.get("validationReason") or val),
+           "script": "", "output": "", "control_output": "", "seconds": 0}
+    return {
+        "id": "D%03d" % idx,
+        "title": f.get("title") or "Untitled deterministic finding",
+        "vulnerability_class": ", ".join(tags) if tags else "Deterministic active scan",
+        "endpoint": ("%s %s" % (f.get("method") or "GET", f.get("url") or "")).strip(),
+        "steps": steps,
+        "request_evidence": "\n".join(req_lines)[:8000] or (f.get("replay") or ""),
+        "response_evidence": "\n".join(resp_lines)[:8000] or (f.get("evidence") or ""),
+        "impact": f.get("impact") or "",
+        "confidence": f.get("confidence", 0.5),
+        "validation": val if val in ("validated", "uncertain", "rejected") else "uncertain",
+        "validation_reason": f.get("validationReason") or "",
+        "severity": (f.get("severity") or "medium").lower(),
+        "cwe": f.get("cwe") or "CWE-000",
+        "validator_evidence": f.get("evidence") or "",
+        "remediation": f.get("remediation") or "",
+        "severity_note": "Deterministic active scan finding",
+        "poc": poc,
+        "host": host,
+        "source": "deterministic-active-scan",
+        "scan_id": f.get("scan_id") or "",
+    }
+
+
+def markdown_report(scan_meta, findings, engagement):
+    target = scan_meta.get("target") or ""
+    lines = ["# Deterministic Active Scan: %s" % target, "",
+             "- **Source:** `openhack-active-scan` (deterministic black-box scanner, not LLM pentest)",
+             "- **Generated:** %s" % (scan_meta.get("finished_at") or now_iso()),
+             "- **Scope:** %s" % ", ".join(scan_meta.get("scope") or []),
+             "- **Requests:** %s" % ((scan_meta.get("request_stats") or {}).get("made", "?")),
+             "- **Findings in OpenHack:** %d" % len(findings), ""]
+    if scan_meta.get("coverage"):
+        c = scan_meta.get("coverage") or {}
+        lines += ["- **Coverage:** routes=%s, high-value surfaces=%s, API endpoints=%s" % (
+            c.get("routes", "?"), c.get("high_value_pages", "?"), c.get("api_endpoints", "?")), ""]
+    lines += ["## Summary", ""]
+    counts = {}
+    for f in findings:
+        counts[f.get("severity")] = counts.get(f.get("severity"), 0) + 1
+    lines += ["%d findings: %d critical, %d high, %d medium, %d low." % (
+        len(findings), counts.get("critical", 0), counts.get("high", 0), counts.get("medium", 0), counts.get("low", 0)), ""]
+    for f in findings:
+        lines += ["## %s: %s" % (f.get("id"), f.get("title")), "",
+                  "- **Severity:** %s" % f.get("severity"),
+                  "- **Class:** %s (%s)" % (f.get("vulnerability_class"), f.get("cwe")),
+                  "- **Endpoint:** `%s`" % f.get("endpoint"),
+                  "- **Validation:** %s. %s" % (f.get("validation"), f.get("validation_reason")),
+                  ""]
+        if f.get("impact"):
+            lines += ["**Impact**", "", str(f.get("impact")), ""]
+        if f.get("steps"):
+            lines += ["**Steps**", ""] + ["- %s" % s for s in f.get("steps")] + [""]
+        if f.get("request_evidence"):
+            lines += ["**Request**", "", "```http", str(f.get("request_evidence")), "```", ""]
+        if f.get("response_evidence"):
+            lines += ["**Response**", "", "```http", str(f.get("response_evidence")), "```", ""]
+        if f.get("remediation"):
+            lines += ["**Recommended Fix**", "", str(f.get("remediation")), ""]
+    return "\n".join(lines) + "\n"
+
+
+def publish_scan(scan_dir, dry_run=False):
+    meta = load_json(os.path.join(scan_dir, "scan.json"), {}) or {}
+    raw = load_json(os.path.join(scan_dir, "findings.json"), []) or []
+    target = meta.get("target") or ""
+    if not target:
+        return {"status": "skip", "reason": "no target in scan.json", "dir": scan_dir}
+    host = host_of(target)
+    scope = meta.get("scope") or [host]
+    eng_id = str(uuid.uuid5(NS, "target:" + target))
+    run_id = str(uuid.uuid5(NS, "run:" + target))
+    findings = []
+    for f in raw:
+        if not isinstance(f, dict):
+            continue
+        sev = (f.get("severity") or "").lower()
+        if sev not in SEV_KEEP:
+            continue
+        if (f.get("validation") or "").lower() == "rejected":
+            continue
+        nf = map_finding(f, len(findings) + 1, host)
+        nf["scan_id"] = meta.get("scan_id") or os.path.basename(scan_dir)
+        findings.append(nf)
+    # sort by severity
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    findings.sort(key=lambda x: (order.get(x.get("severity"), 9), x.get("endpoint") or ""))
+    for i, nf in enumerate(findings, 1):
+        nf["id"] = "D%03d" % i
+    eng_dir = os.path.join(PENTEST_DIR, eng_id)
+    run_dir = os.path.join(eng_dir, "runs", run_id)
+    now = now_iso()
+    engagement = {
+        "id": eng_id,
+        "name": "Deterministic Active Scan — %s" % host,
+        "description": "Deterministic black-box active scan findings published by openhack-active-publish (not an LLM pentest).",
+        "targetUrl": target,
+        "scope": scope,
+        "authorization": {"authorizedBy": "OpenHack deterministic active scanner", "reference": "openhack-active-scan", "confirmed": True},
+        "rules": {"destructive": False, "scanners": True, "acceptInvalidTls": True,
+                  "maxRequestsPerSecond": 10, "notes": "Deterministic active scan; read-only GET/HEAD/OPTIONS"},
+        "credentials": [],
+        "headers": [],
+        "sourcePath": "",
+        "model": None,
+        "budget": {"minutes": 120, "usd": 0.1},
+        "reconMinutes": 0,
+        "poc": "off",
+        "createdAt": now,
+        "updatedAt": now,
+    }
+    started = meta.get("started_at") or now
+    finished = meta.get("finished_at") or now
+    run_summary = {
+        "id": run_id,
+        "engagementId": eng_id,
+        "state": "complete",
+        "startedAt": started,
+        "model": "openhack-active-scan",
+        "provider": "Deterministic",
+        "phase": "Complete",
+        "findings": len(findings),
+        "setup": {"targetUrl": target, "scope": scope},
+        "costUnknown": False,
+        "finishedAt": finished,
+    }
+    engagement_public = {
+        "target_url": target,
+        "engagement_id": eng_id,
+        "scope": scope,
+        "authorization": {"authorized_by": "OpenHack deterministic active scanner", "reference": "openhack-active-scan"},
+        "rules": {"destructive": False, "scanners": True, "accept_invalid_tls": True, "max_requests_per_second": 10.0},
+        "poc": "off",
+    }
+    report = {
+        "schema": "ph4.pentest-report.v1",
+        "target_url": target,
+        "started_at": started,
+        "finished_at": finished,
+        "state": "complete",
+        "model": "openhack-active-scan",
+        "scanner": "deterministic-active-scan",
+        "engagement": engagement_public,
+        "findings": findings,
+        "rejected": [],
+        "unproven": [],
+        "estimated_cost_usd": 0.0,
+        "wall_seconds": 0.0,
+        "traffic": meta.get("request_stats") or {},
+    }
+    result = {"status": "published" if not dry_run else "dry-run", "engagement": eng_id, "run": run_id,
+              "target": target, "findings": len(findings), "scan_dir": scan_dir}
+    if dry_run:
+        result["titles"] = [f.get("title") for f in findings]
+        return result
+    os.makedirs(run_dir, exist_ok=True)
+    save_json(os.path.join(eng_dir, "engagement.json"), engagement, 0o600)
+    save_json(os.path.join(run_dir, "engagement.public.json"), engagement_public, 0o600)
+    save_json(os.path.join(run_dir, "report.json"), report, 0o600)
+    with open(os.path.join(run_dir, "report.md"), "w", encoding="utf-8") as fh:
+        fh.write(markdown_report(meta, findings, engagement))
+    try:
+        os.chmod(os.path.join(run_dir, "report.md"), 0o600)
+    except OSError:
+        pass
+    # remove other old runs for this deterministic engagement so Findings has no stale duplicates
+    runs_root = os.path.join(eng_dir, "runs")
+    for entry in os.listdir(runs_root):
+        full = os.path.join(runs_root, entry)
+        if entry in (run_id + ".json", run_id):
+            continue
+        try:
+            if os.path.isdir(full):
+                shutil.rmtree(full)
+            else:
+                os.unlink(full)
+        except OSError:
+            pass
+    save_json(os.path.join(runs_root, run_id + ".json"), run_summary, 0o600)
+    src = load_json(os.path.join(scan_dir, "scan.json"), {}) or {}
+    # keep an audit marker in active-scans
+    save_json(os.path.join(ACTIVE_DIR, "publish-state.json"), {"at": now_iso(), "target": target, "engagementId": eng_id, "runId": run_id, "findings": len(findings)}, 0o600)
+    return result
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="openhack-active-publish")
+    ap.add_argument("--auto", action="store_true")
+    ap.add_argument("--scan-dir", default="")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--all", action="store_true", help="Publish all scan dirs (default: latest per target)")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    if a.scan_dir:
+        dirs = [os.path.abspath(os.path.expanduser(a.scan_dir))]
+    else:
+        dirs = []
+        for sp in glob.glob(os.path.join(ACTIVE_DIR, "*", "scan.json")):
+            d = os.path.dirname(sp)
+            meta = load_json(sp, {}) or {}
+            if meta.get("target"):
+                dirs.append((os.path.getmtime(sp), d, meta.get("target")))
+        dirs.sort(reverse=True)
+        if not a.all:
+            seen = set(); latest = []
+            for _, d, target in dirs:
+                if target in seen:
+                    continue
+                seen.add(target); latest.append(d)
+            dirs = latest
+        else:
+            dirs = [d for _, d, _ in dirs]
+    results = []
+    for d in dirs:
+        try:
+            r = publish_scan(d, dry_run=a.dry_run)
+        except Exception as e:
+            r = {"status": "error", "dir": d, "error": repr(e)}
+        results.append(r)
+    if a.json:
+        print(json.dumps({"results": results}, ensure_ascii=False, indent=2))
+    else:
+        for r in results:
+            print("%s: %s (%s) findings=%s eng=%s" % (r.get("status"), r.get("target") or r.get("dir"), r.get("scan_dir", ""), r.get("findings"), str(r.get("engagement", ""))[:8]))
+            for t in r.get("titles") or []:
+                print("   - %s" % t)
+        if not results:
+            print("No active scans found to publish.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

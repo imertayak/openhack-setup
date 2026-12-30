@@ -1,0 +1,1018 @@
+#!/usr/bin/env python3
+"""Deterministic active (DAST) scan layer for OpenHack engagements.
+
+Features:
+- Scope-aware, rate-limited, read-only HTTP engine with retry, caching and evidence capture
+- Security headers, cookie flags, CORS, TLS, HTTP methods, sensitive-file exposure checks
+- OpenAPI/Swagger, GraphQL and same-origin link/form discovery
+- WAF/IPS fingerprinting plus non-destructive signature-evasion and trusted-header bypass tests
+- Auth/role matrix with optional login/session profiles; conservative authorization/IDOR candidates
+- OAST callback server/probe for blind SSRF parameters
+- Optional nuclei/ZAP integration
+- Reproducible JSON + Markdown output under ~/.openhack/active-scans/<scan-id>/
+
+Usage:
+  openhack-active-scan --engagement <id> [--profile safe|standard]
+  openhack-active-scan --latest
+  openhack-active-scan --target https://example.test --scope example.test [--rps 5]
+      [--headers-json FILE] [--auth-config FILE] [--no-waf-bypass] [--no-nuclei]
+      [--with-zap] [--oast-listen 0.0.0.0:8089] [--oast-public-url URL] [--max-requests 2000]
+"""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from openhack_active_lib import (ACTIVE_DIR, OH_HOME, PENTEST_DIR, SEV_ORDER, HttpClient, OutOfScope,
+                                 app_evidence_request, app_evidence_response, check_tcp, check_tls, curl_command,
+                                 dedupe_findings, detect_waf, is_blocked_response, load_json, log, looks_like_same_page,
+                                 make_finding, now_iso, redact_headers, safe_name, sanitize_text, save_json, which)
+import openhack_blackbox_lib as bb
+
+COMMON_SPEC_PATHS = [
+    "/openapi.json", "/openapi.yaml", "/openapi.yml",
+    "/swagger.json", "/swagger.yaml", "/swagger.yml",
+    "/api-docs", "/api-docs/", "/api-docs/swagger.json", "/api/swagger.json", "/api/openapi.json",
+    "/v2/api-docs", "/v3/api-docs", "/v3/api-docs/swagger-config",
+    "/swagger/v1/swagger.json", "/swagger-ui.html", "/swagger-ui/", "/swagger-ui/index.html",
+    "/redoc", "/redoc/",
+]
+SENSITIVE_PATHS = [
+    ("/.git/HEAD", re.compile(r"(?m)^ref:\s+refs/|^[0-9a-f]{40}\s*$"), "Exposed .git repository metadata", "high"),
+    ("/.env", re.compile(r"(?im)^[A-Z0-9_]{3,}\s*=.*$"), "Exposed .env file", "critical"),
+    ("/.svn/entries", re.compile(r"(?m)^dir$|^12$"), "Exposed .svn metadata", "medium"),
+    ("/.DS_Store", re.compile(r"Bud1"), "Exposed .DS_Store", "low"),
+]
+SENSITIVE_URL_KEYWORDS = re.compile(r"(?i)(admin|internal|manage|config|setting|user|account|export|debug|metrics|actuator|backup|private|secret|token|billing|invoice|tenant)")
+SSRF_PARAM_NAMES = re.compile(r"(?i)^(url|uri|link|dest|destination|redirect|redirect_uri|next|continue|path|file|proxy|fetch|host|domain|callback|webhook|image|avatar|feed|src|target|return|return_url|returnUrl|endpoint)$")
+SAFE_SKIP_WORDS = re.compile(r"(?i)(logout|signout|sign-out|delete|remove|destroy|unsubscribe|resend|reset-password|change-password)")
+
+
+class OastServer:
+    def __init__(self, listen="0.0.0.0:8089"):
+        self.hits = []
+        self.lock = threading.Lock()
+        host, _, port = listen.rpartition(":")
+        if not host:
+            host, port = "0.0.0.0", listen
+        self.host, self.port = host, int(port)
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _record(self):
+                with outer.lock:
+                    outer.hits.append({"path": self.path, "from": self.client_address[0], "method": self.command,
+                                       "headers": redact_headers(dict(self.headers.items())), "at": time.time()})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                try:
+                    self.wfile.write(b"ok")
+                except Exception:
+                    pass
+            do_GET = _record
+            do_HEAD = _record
+            do_POST = _record
+            def log_message(self, *a):
+                return
+        self.httpd = ThreadingHTTPServer((self.host, self.port), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:
+            pass
+
+    def find_token(self, token):
+        with self.lock:
+            for h in self.hits:
+                if token in h["path"]:
+                    return h
+        return None
+
+
+def load_engagement_cfg(eng_id):
+    ep = os.path.join(PENTEST_DIR, eng_id, "engagement.json")
+    e = load_json(ep, {}) or {}
+    if not e:
+        raise SystemExit("Engagement not found: " + ep)
+    return e
+
+
+def resolve_cfg(a):
+    engagement = {}
+    if a.engagement:
+        engagement = load_engagement_cfg(a.engagement)
+    elif a.latest:
+        dirs = sorted(glob.glob(os.path.join(PENTEST_DIR, "*")), key=lambda p: os.path.getmtime(p), reverse=True)
+        if not dirs:
+            raise SystemExit("No pentest engagements found under " + PENTEST_DIR)
+        engagement = load_engagement_cfg(os.path.basename(dirs[0]))
+        a.engagement = os.path.basename(dirs[0])
+    target = a.target or engagement.get("targetUrl")
+    if not target:
+        raise SystemExit("Provide --target URL or --engagement ID")
+    if "://" not in target:
+        target = "https://" + target
+    scope = [x.strip() for x in (a.scope or "").split(",") if x.strip()] or (engagement.get("scope") or [])
+    if not scope:
+        scope = [urllib.parse.urlsplit(target).hostname or ""]
+    rules = engagement.get("rules") or {}
+    headers = []
+    if engagement.get("headers"):
+        headers += engagement["headers"]
+    if a.headers_json:
+        headers += load_json(a.headers_json, []) or []
+    rps = float(a.rps if a.rps is not None else (rules.get("maxRequestsPerSecond") or 5))
+    verify_tls = not bool(rules.get("acceptInvalidTls", False))
+    allow_scanners = bool(rules.get("scanners", True))
+    profile = a.profile
+    if profile == "safe":
+        rps = min(rps, 3.0)
+    return {
+        "engagement_id": a.engagement or "",
+        "target": target,
+        "scope": scope,
+        "headers": headers,
+        "rps": max(0.1, min(rps, 50.0)),
+        "timeout": a.timeout,
+        "verify_tls": verify_tls,
+        "allow_scanners": allow_scanners,
+        "destructive": False,
+        "profile": profile,
+        "credentials": engagement.get("credentials") or [],
+        "source_path": engagement.get("sourcePath") or "",
+        "engagement": engagement,
+    }
+
+
+def add_finding(findings, resp=None, **kw):
+    request = app_evidence_request(resp) if resp else kw.pop("request", {})
+    response = app_evidence_response(resp) if resp else kw.pop("response", {})
+    return make_finding(findings, request=request, response=response, **kw)
+
+
+# --- discovery ---------------------------------------------------------------
+def discover(client, target, findings, cfg):
+    routes = {target}
+    html_links = []
+    base = urllib.parse.urlsplit(target)
+    base_origin = "%s://%s" % (base.scheme, base.netloc)
+    resp = client.get(target)
+    if not resp.get("ok"):
+        log("Baseline request failed: %s" % resp.get("error"))
+        return routes, html_links, resp
+    # robots.txt / sitemap
+    for p in ("/robots.txt", "/sitemap.xml"):
+        u = urllib.parse.urljoin(base_origin + "/", p)
+        if client.scope.allow_url(u):
+            r = client.get(u)
+            if r.get("status") == 200:
+                for line in (r.get("body") or "").splitlines():
+                    line = line.strip()
+                    if line.lower().startswith(("allow:", "disallow:")):
+                        path = line.split(":", 1)[1].strip()
+                        if path and not any(x in path for x in ("*", "$")):
+                            routes.add(urllib.parse.urljoin(base_origin + "/", path))
+                    elif line.startswith("<loc>"):
+                        m = re.search(r"<loc>\s*([^<]+)\s*</loc>", line)
+                        if m:
+                            u2 = m.group(1).strip()
+                            if client.scope.allow_url(u2):
+                                routes.add(u2)
+    # HTML links / forms / scripts
+    body = resp.get("body") or ""
+    for m in re.finditer(r'''(?i)(?:href|src|action)\s*=\s*["']([^"'#]+)["']''', body):
+        raw = m.group(1).strip()
+        if raw.lower().startswith(("javascript:", "mailto:", "tel:", "data:")):
+            continue
+        u = urllib.parse.urljoin(resp.get("final_url") or target, raw)
+        if not client.scope.allow_url(u):
+            continue
+        if SAFE_SKIP_WORDS.search(urllib.parse.urlsplit(u).path or ""):
+            continue
+        routes.add(u)
+    # fetch same-origin HTML pages (depth 1-2, bounded)
+    queue = [u for u in list(routes) if client.scope.allow_url(u)][:40]
+    fetched = set()
+    while queue and len(fetched) < 30:
+        u = queue.pop(0)
+        pu = urllib.parse.urlsplit(u)
+        if pu.path and re.search(r"(?i)\.(css|js|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|pdf|zip|gz|mp4|mp3)$", pu.path):
+            continue
+        if u in fetched:
+            continue
+        fetched.add(u)
+        r = client.get(u)
+        if not r.get("ok"):
+            continue
+        ct = (r.get("headers", {}).get("Content-Type") or r.get("headers", {}).get("content-type") or "").lower()
+        if "html" not in ct and "<html" not in (r.get("body") or "").lower()[:2000]:
+            continue
+        html_links.append({"url": u, "status": r.get("status")})
+        for m in re.finditer(r'''(?i)(?:href|action)\s*=\s*["']([^"'#]+)["']''', r.get("body") or ""):
+            raw = m.group(1).strip()
+            if raw.lower().startswith(("javascript:", "mailto:", "tel:", "data:")):
+                continue
+            u2 = urllib.parse.urljoin(r.get("final_url") or u, raw)
+            if not client.scope.allow_url(u2):
+                continue
+            path = urllib.parse.urlsplit(u2).path or ""
+            if SAFE_SKIP_WORDS.search(path) or re.search(r"(?i)\.(css|js|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|pdf|zip|gz)$", path):
+                continue
+            if len(routes) < 160:
+                routes.add(u2)
+    # OpenAPI / Swagger / ReDoc documentation on target origin and other scope hosts
+    origins = {base_origin}
+    for scope_host in (cfg.get("scope") or []):
+        sh = str(scope_host or "").strip().lower()
+        if not sh or sh.startswith("*."):
+            continue
+        if "://" in sh:
+            origins.add(sh.rstrip("/"))
+        else:
+            origins.add("%s://%s" % (base.scheme, sh))
+    for origin in sorted(origins):
+        origin_routes = set()
+        for p in COMMON_SPEC_PATHS:
+            u = urllib.parse.urljoin(origin + "/", p)
+            if not client.scope.allow_url(u):
+                continue
+            r = client.get(u)
+            if not (r.get("ok") and r.get("status") == 200):
+                continue
+            det = bb.detect_api_documentation(u, r)
+            if not det:
+                continue
+            routes.add(u)
+            origin_routes.add(u)
+            txt = r.get("body") or ""
+            if '"paths"' in txt[:200000] or re.search(r"(?m)^\s*paths\s*:", txt[:200000]):
+                try:
+                    spec = json.loads(txt)
+                    for path, methods in list((spec.get("paths") or {}).items())[:200]:
+                        if isinstance(methods, dict):
+                            for method in methods:
+                                if method.lower() in ("get", "head", "options"):
+                                    routes.add(urllib.parse.urljoin(origin + "/", path.lstrip("/")))
+                except Exception:
+                    pass
+            bb.add_api_doc_finding(findings, u, r)
+            # Also add a spec-specific high finding alias (deduped by URL/title)
+            if "Swagger UI" in det[0] or "ReDoc" in det[0]:
+                # UI page itself is already reported high by add_api_doc_finding
+                pass
+    # GraphQL introspection (exposed schema = API documentation exposure)
+    for gp in ("/graphql", "/api/graphql", "/graphiql"):
+        u = urllib.parse.urljoin(base_origin + "/", gp)
+        r = client.post(u, data=json.dumps({"query": "{__schema{queryType{name}}}"}),
+                        headers={"Content-Type": "application/json"})
+        if r.get("ok") and r.get("status") == 200 and "__schema" in (r.get("body") or ""):
+            routes.add(u)
+            add_finding(findings, resp=r, title="GraphQL introspection enabled (API schema documentation exposed)", severity="high", cwe="CWE-200",
+                        url=u, method="POST", parameter="query",
+                        evidence="GraphQL introspection query returned __schema",
+                        impact="Schema introspection exposes types, fields and mutations, giving attackers a complete API map.",
+                        remediation="Disable introspection in production or require authentication and restrict schema visibility.",
+                        validation="validated", validation_reason="Deterministic introspection response",
+                        tags=["discovery", "api-docs", "graphql"])
+            break
+    return routes, html_links, resp
+
+
+# --- deterministic checks ----------------------------------------------------
+def security_checks(client, target, baseline, findings, cfg):
+    headers = {k.lower(): v for k, v in (baseline.get("headers") or {}).items()}
+    missing = []
+    if target.lower().startswith("https://") and "strict-transport-security" not in headers:
+        missing.append("Strict-Transport-Security")
+    if "content-security-policy" not in headers:
+        missing.append("Content-Security-Policy")
+    if "x-content-type-options" not in headers or headers.get("x-content-type-options", "").lower() != "nosniff":
+        missing.append("X-Content-Type-Options")
+    if "x-frame-options" not in headers and "frame-ancestors" not in headers.get("content-security-policy", ""):
+        missing.append("X-Frame-Options/frame-ancestors")
+    if "referrer-policy" not in headers:
+        missing.append("Referrer-Policy")
+    if missing:
+        add_finding(findings, resp=baseline, title="Missing recommended security headers", severity="low", cwe="CWE-693",
+                    url=target, method="GET", parameter=",".join(missing),
+                    evidence="Missing headers: " + ", ".join(missing),
+                    impact="Missing browser defense-in-depth headers can increase impact of XSS, clickjacking or MIME sniffing.",
+                    remediation="Add the missing headers at the application/reverse-proxy layer and validate with a baseline template.",
+                    validation="validated", validation_reason="Header absent in baseline HTTP response",
+                    tags=["headers", "hardening"])
+    # cookies
+    raw_sc = []
+    for k, v in (baseline.get("headers") or {}).items():
+        if k.lower() == "set-cookie":
+            raw_sc.append(v)
+    bad = []
+    for sc in raw_sc:
+        low = sc.lower()
+        name = sc.split("=", 1)[0].strip()
+        probs = []
+        if target.lower().startswith("https://") and "secure" not in low:
+            probs.append("Secure")
+        if "httponly" not in low:
+            probs.append("HttpOnly")
+        if "samesite" not in low:
+            probs.append("SameSite")
+        if probs:
+            bad.append("%s missing %s" % (name, "/".join(probs)))
+    if bad:
+        add_finding(findings, resp=baseline, title="Cookie missing security attributes", severity="low", cwe="CWE-614",
+                    url=target, method="GET", parameter="cookie",
+                    evidence="; ".join(bad[:10]),
+                    impact="Cookies without Secure/HttpOnly/SameSite are more exposed to theft or cross-site misuse.",
+                    remediation="Set Secure, HttpOnly and an appropriate SameSite attribute on session cookies.",
+                    validation="validated", validation_reason="Set-Cookie header inspected",
+                    tags=["cookies", "hardening"])
+    # CORS (credentialed reflection is deterministic; avoid reporting harmless public CORS)
+    origin = "https://oh-cors-canary.invalid"
+    cors = client.get(target, headers={"Origin": origin})
+    acao = (cors.get("headers", {}).get("Access-Control-Allow-Origin") or cors.get("headers", {}).get("access-control-allow-origin") or "").strip()
+    acac = (cors.get("headers", {}).get("Access-Control-Allow-Credentials") or cors.get("headers", {}).get("access-control-allow-credentials") or "").strip().lower()
+    if acao and acao not in ("null",) and acac == "true" and (acao == origin or acao == "*"):
+        add_finding(findings, resp=cors, title="CORS misconfiguration allows credentialed cross-origin access", severity="high",
+                    cwe="CWE-942", url=target, method="GET", parameter="Origin",
+                    evidence="Access-Control-Allow-Origin: %s ; Access-Control-Allow-Credentials: true for Origin: %s" % (acao, origin),
+                    impact="A malicious site can make credentialed cross-origin requests and read responses.",
+                    remediation="Restrict Access-Control-Allow-Origin to an explicit trusted allowlist and never combine wildcard/reflection with credentials.",
+                    validation="validated", validation_reason="Deterministic differential response to canary Origin header",
+                    tags=["cors", "access-control"])
+    # TLS
+    if target.lower().startswith("https://"):
+        u = urllib.parse.urlsplit(target)
+        tls = check_tls(u.hostname or "", u.port or 443, timeout=cfg["timeout"])
+        if tls.get("ok"):
+            if tls.get("days_left") is not None and tls["days_left"] < 14:
+                add_finding(findings, title="TLS certificate expires soon", severity="medium", cwe="CWE-298",
+                            url=target, method="GET", evidence="Certificate expires in %s days (%s)" % (tls["days_left"], tls.get("not_after")),
+                            impact="Clients may reject connections after expiry, causing outage.",
+                            remediation="Renew and deploy the certificate before expiry.",
+                            validation="validated", validation_reason="TLS certificate notAfter parsed",
+                            tags=["tls", "certificate"])
+            proto = tls.get("protocol") or ""
+            if proto in ("SSLv2", "SSLv3", "TLSv1", "TLSv1.0", "TLSv1.1"):
+                add_finding(findings, title="Weak TLS protocol negotiated", severity="medium", cwe="CWE-326",
+                            url=target, method="GET", evidence="Negotiated protocol: %s" % proto,
+                            impact="Legacy TLS versions are vulnerable to known downgrade/decryption attacks.",
+                            remediation="Disable TLS < 1.2 and prefer TLS 1.2/1.3 with modern ciphers.",
+                            validation="validated", validation_reason="TLS handshake protocol observed",
+                            tags=["tls"])
+    # HTTP methods
+    opt = client.options(target)
+    allow = (opt.get("headers", {}).get("Allow") or opt.get("headers", {}).get("allow") or "")
+    if allow:
+        for meth in ("TRACE", "TRACK"):
+            if meth in allow.upper():
+                add_finding(findings, resp=opt, title="HTTP %s method enabled" % meth, severity="medium", cwe="CWE-650",
+                            url=target, method="OPTIONS", evidence="Allow: " + allow,
+                            impact="Cross-site tracing or method abuse may be possible.",
+                            remediation="Disable TRACE/TRACK on the web server/reverse proxy.",
+                            validation="validated", validation_reason="OPTIONS Allow header advertises %s" % meth,
+                            tags=["http-methods"])
+    # sensitive files
+    for path, rx, title, sev in SENSITIVE_PATHS:
+        u = urllib.parse.urljoin(target, path)
+        if not client.scope.allow_url(u):
+            continue
+        r = client.get(u)
+        if r.get("ok") and r.get("status") == 200:
+            txt = r.get("body") or ""
+            if rx.search(txt[:50000]):
+                add_finding(findings, resp=r, title=title, severity=sev, cwe="CWE-538", url=u, method="GET",
+                            evidence=sanitize_text(txt, 1500),
+                            impact="Sensitive repository/configuration content is publicly downloadable.",
+                            remediation="Remove the exposed file from the web root, rotate disclosed secrets and block dotfiles at the proxy.",
+                            validation="validated", validation_reason="Response content matched strict marker for %s" % path,
+                            tags=["exposure", "sensitive-file"])
+
+
+# --- WAF / IPS detection and bypass probes -----------------------------------
+def evasion_variants(payload, kind):
+    out = []
+    enc1 = urllib.parse.quote(payload, safe="")
+    enc2 = urllib.parse.quote(enc1, safe="")
+    out.append(("url-encoded", enc1))
+    out.append(("double-url-encoded", enc2))
+    if kind == "xss":
+        mixed = "<SvG/OnLoAd=ohprobe()>"
+        out.append(("mixed-case-tag", mixed))
+        out.append(("tab-separated", urllib.parse.quote("<svg\t/onload=ohprobe()>", safe="")))
+        out.append(("newline-separated", urllib.parse.quote("<svg\n/onload=ohprobe()>", safe="")))
+        out.append(("html-entity-tag", urllib.parse.quote("&#x3c;svg onload=ohprobe()&#x3e;", safe="")))
+    elif kind == "sqli":
+        out.append(("sql-comment-whitespace", urllib.parse.quote("'/**/OR/**/'1'='1", safe="")))
+        out.append(("sql-tab-whitespace", "%27%09OR%091%3D1"))
+        out.append(("sql-plus-whitespace", urllib.parse.quote("'+OR+'1'='1", safe="")))
+        out.append(("sql-case-mix", urllib.parse.quote("' oR '1'='1", safe="")))
+    elif kind == "lfi":
+        out.append(("double-slash", "..%2f..%2f..%2f..%2fetc%2fpasswd"))
+        out.append(("dot-dot-encoded", "%2e%2e%2f%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd"))
+        out.append(("mixed-dots", "..%252f..%252f..%252fetc%252fpasswd"))
+    return out
+
+
+def waf_checks(client, target, baseline_resp, findings, cfg):
+    waf = detect_waf(baseline_resp)
+    findings_conf = {"waf": waf, "bypass": [], "blocking_detected": False}
+    if waf.get("detected"):
+        add_finding(findings, resp=baseline_resp, title="WAF/IPS detected: %s" % ", ".join(waf["names"]), severity="info",
+                    cwe="CWE-693", url=target, method="GET", evidence="; ".join(waf.get("evidence") or waf["names"]),
+                    impact="A web application firewall or IPS is filtering requests; protection can be bypassed if rules are incomplete.",
+                    remediation="Keep WAF rules updated, use positive security models and monitor bypass attempts.",
+                    validation="validated", validation_reason="WAF fingerprint matched response headers/body",
+                    tags=["waf", "fingerprint"])
+    # Probe with harmless trigger signatures on a benign parameter.
+    if not cfg["allow_scanners"] or cfg.get("no_waf_bypass"):
+        return findings_conf
+    probe_name = "oh_probe"
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(target).query)
+        for k in q:
+            if not re.search(r"(?i)(token|password|secret|session|auth)", k):
+                probe_name = k
+                break
+    except Exception:
+        pass
+
+    def url_with(val, pre_encoded=False):
+        u = urllib.parse.urlsplit(target)
+        pairs = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+        parts = [urllib.parse.urlencode([(k, v)]) for k, v in pairs if k != probe_name]
+        val_part = val if pre_encoded else urllib.parse.quote_plus(str(val))
+        parts.append(urllib.parse.quote_plus(probe_name) + "=" + val_part)
+        return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path or "/", "&".join(parts), ""))
+
+    rand = hashlib.sha256((target + now_iso()).encode()).hexdigest()[:8]
+    benign_val = "ohbenign" + rand
+    base_probe = client.get(url_with(benign_val))
+    if not base_probe.get("ok"):
+        return findings_conf
+    if is_blocked_response(base_probe):
+        log("WAF/IPS blocks even a benign probe; skipping bypass probes")
+        return findings_conf
+    payloads = [
+        ("xss", "waf-xss", "<svg/onload=ohprobe()>"),
+        ("sqli", "waf-sqli", "' OR '1'='1"),
+        ("lfi", "waf-lfi", "../../../../etc/passwd"),
+    ]
+    max_variant_tests = int(os.environ.get("OH_WAF_MAX_VARIANTS", "12"))
+    for kind, tag, payload in payloads:
+        test_url = url_with(payload)
+        trig = client.get(test_url, use_cache=False)
+        if not trig.get("ok"):
+            continue
+        if not is_blocked_response(trig):
+            # If payload not blocked, no bypass finding for this signature; still record if response reflects unescaped XSS.
+            body = trig.get("body") or ""
+            if kind == "xss" and payload in body and "<svg/onload=ohprobe()>" in body:
+                add_finding(findings, resp=trig, title="Reflected XSS via %s parameter" % probe_name, severity="high", cwe="CWE-79",
+                            url=test_url, method="GET", parameter=probe_name,
+                            evidence="Payload %r reflected unmodified in HTML response" % payload,
+                            impact="Attacker-controlled script executes in a victim's browser.",
+                            remediation="Context-aware output encoding and CSP; validate input.",
+                            validation="validated", validation_reason="Unescaped reflection of executable payload",
+                            tags=["xss", "injection"])
+            continue
+        # Blocked -> WAF/IPS filtering confirmed; fingerprint the block response and try evasions.
+        findings_conf["blocking_detected"] = True
+        if not findings_conf.get("_block_finding"):
+            tw = detect_waf(trig)
+            names = list(dict.fromkeys((waf.get("names") or []) + (tw.get("names") or [])))
+            label = ", ".join(names) if names else "signature-based filtering"
+            add_finding(findings, resp=trig, title="WAF/IPS blocking detected (%s)" % label, severity="info",
+                        cwe="CWE-693", url=url_with(payload), method="GET", parameter=probe_name,
+                        evidence="Harmless %s probe returned HTTP %s with block response; signals=%s" % (kind, trig.get("status"), "; ".join((tw.get("evidence") or [])[:4]) or "block page"),
+                        impact="A WAF/IPS is filtering attack-like signatures; incomplete rules may be bypassable.",
+                        remediation="Normalize/decode before inspection, tune rules for encoded/header variants and do not trust spoofable client IP headers.",
+                        validation="validated", validation_reason="Deterministic block response for harmless signature probe",
+                        tags=["waf", "fingerprint"])
+            findings_conf["_block_finding"] = True
+        tested = 0
+        bypasses = []
+        variants = evasion_variants(payload, kind)
+        for tech, variant in variants:
+            if tested >= max_variant_tests:
+                break
+            tested += 1
+            vu = url_with(variant, pre_encoded=True)
+            vr = client.get(vu, use_cache=False)
+            if vr.get("ok") and not is_blocked_response(vr) and (looks_like_same_page(base_probe, vr, 0.6) or vr.get("status") in (200, 201, 204, 301, 302, 400)):
+                strong = False
+                body = vr.get("body") or ""
+                if kind == "lfi" and "root:x:0:0" in body:
+                    strong = True
+                if kind == "xss" and "<svg/onload=ohprobe()>" in body:
+                    strong = True
+                if kind == "sqli" and re.search(r"(?i)(sql syntax|mysql_|postgres|sqlite|ora-\d+|mssql|syntax error)", body):
+                    strong = True
+                bypasses.append((tech, vu, vr, strong))
+                break
+        # Header-based trusted proxy bypass attempts
+        if not bypasses and kind in ("sqli", "xss"):
+            for hn in ("X-Forwarded-For", "X-Real-IP", "X-Originating-IP", "X-Client-IP", "CF-Connecting-IP", "True-Client-IP"):
+                if tested >= max_variant_tests:
+                    break
+                tested += 1
+                vr = client.get(test_url, headers={hn: "127.0.0.1"}, use_cache=False)
+                if vr.get("ok") and not is_blocked_response(vr) and (looks_like_same_page(base_probe, vr, 0.6) or vr.get("status") in (200, 201, 204, 301, 302, 400)):
+                    strong = kind == "xss" and "<svg/onload=ohprobe()>" in (vr.get("body") or "")
+                    bypasses.append(("header-spoof:" + hn, test_url, vr, strong))
+                    break
+        if bypasses:
+            tech, vu, vr, strong = bypasses[0]
+            blocks = waf.get("names") or ["WAF/IPS"]
+            sev = "high" if strong else "medium"
+            title = "WAF/IPS signature bypass via %s (%s)" % (tech, kind)
+            add_finding(findings, resp=vr, title=title, severity=sev, cwe="CWE-693", url=vu, method="GET", parameter=probe_name,
+                        evidence=json.dumps({"waf": blocks, "blocked_probe": {"status": trig.get("status"), "len": trig.get("raw_len")},
+                                             "baseline": {"status": base_probe.get("status"), "len": base_probe.get("raw_len")},
+                                             "bypass": {"status": vr.get("status"), "len": vr.get("raw_len"), "technique": tech},
+                                             "strong_sink_signal": strong}, ensure_ascii=False),
+                        impact="A request carrying a signature blocked by the WAF/IPS reached the application unchanged. This can expose injection classes behind the device.",
+                        remediation="Normalize and decode inputs before WAF inspection, tune rules for encoding/whitespace/header variants, do not trust spoofable client IP headers, and fix the underlying input handling.",
+                        validation="validated", validation_reason="Differential response: blocked baseline payload vs allowed encoded/header variant reaching app",
+                        tags=["waf-bypass", kind], confidence=0.8 if strong else 0.65)
+            findings_conf["bypass"].append({"kind": kind, "technique": tech, "status": vr.get("status"), "strong": strong})
+            break
+    findings_conf.pop("_block_finding", None)
+    return findings_conf
+
+
+# --- auth / role matrix ------------------------------------------------------
+def load_roles(cfg, a):
+    profiles = []
+    if a.auth_config:
+        d = load_json(os.path.expanduser(a.auth_config), {}) or {}
+        arr = d.get("profiles") if isinstance(d, dict) else d
+        for p in arr or []:
+            if isinstance(p, dict) and p.get("role"):
+                hdr = dict(p.get("headers") or {})
+                merged = list(cfg["headers"] or []) + [{"name": k, "value": v} for k, v in hdr.items()]
+                profiles.append({"role": str(p["role"]), "headers": hdr,
+                                 "client": HttpClient(cfg["target"], cfg["scope"], headers=merged, max_rps=cfg["rps"],
+                                                      timeout=cfg["timeout"], verify_tls=cfg["verify_tls"],
+                                                      engagement_id=cfg["engagement_id"], allow_unsafe_methods=True)})
+    # Try logging in with engagement credentials (safe login endpoints only)
+    creds = cfg.get("credentials") or []
+    if creds:
+        login_paths = ["/login", "/api/login", "/auth/login", "/api/auth/login", "/signin", "/api/auth/signin"]
+        for cred in creds:
+            if not isinstance(cred, dict):
+                continue
+            role = cred.get("role") or cred.get("label") or "user"
+            user = cred.get("username") or ""
+            pwd = cred.get("password") or ""
+            if not user or not pwd:
+                continue
+            hc = HttpClient(cfg["target"], cfg["scope"], headers=cfg["headers"], max_rps=cfg["rps"], timeout=cfg["timeout"],
+                            verify_tls=cfg["verify_tls"], engagement_id=cfg["engagement_id"], allow_unsafe_methods=True,
+                            max_requests=cfg.get("max_requests", 0))
+            origin = "%s://%s" % (urllib.parse.urlsplit(cfg["target"]).scheme, urllib.parse.urlsplit(cfg["target"]).netloc)
+            ok = False
+            for lp in login_paths:
+                u = urllib.parse.urljoin(origin + "/", lp)
+                if not hc.scope.allow_url(u):
+                    continue
+                for body, ctype in (({"username": user, "password": pwd}, "application/json"),
+                                    (urllib.parse.urlencode({"username": user, "password": pwd}), "application/x-www-form-urlencoded")):
+                    r = hc.post(u, headers={"Content-Type": ctype}, data=body if isinstance(body, str) else json.dumps(body))
+                    if r.get("ok") and r.get("status") in (200, 201, 302, 303):
+                        low = (r.get("body") or "").lower()
+                        j = hc.jar
+                        has_cookie = len(list(j)) > 0
+                        token_present = bool(re.search(r"(?i)(access_token|refresh_token|id_token|jwt|sessionid|set-cookie)", low[:5000]) or has_cookie)
+                        if token_present and not re.search(r"(?i)(invalid|incorrect|wrong password|login failed|unauthorized)", low[:3000]):
+                            ok = True
+                            break
+                if ok:
+                    break
+            if ok:
+                profiles.append({"role": role, "client": hc})
+            else:
+                log("Could not authenticate role %r with automatic login endpoints; use --auth-config for pre-authenticated headers/cookies" % role)
+    return [p for p in profiles if p.get("role")]
+
+
+def authz_checks(client, cfg, routes, findings, a):
+    profiles = load_roles(cfg, a)
+    if not profiles:
+        return {"ran": False, "roles": 0}
+    roles = [{"role": "anonymous", "client": client}] + [p for p in profiles if isinstance(p.get("client"), HttpClient)]
+    if len(roles) < 2:
+        return {"ran": False, "roles": len(roles)}
+    # Limit routes; prefer same-origin, non-static, sensorily interesting paths
+    urls = []
+    for u in sorted(routes):
+        p = urllib.parse.urlsplit(u)
+        if not client.scope.allow_url(u):
+            continue
+        if re.search(r"(?i)\.(css|js|png|jpg|svg|ico|woff2?|ttf|pdf|zip|gz|map)$", p.path or ""):
+            continue
+        if SAFE_SKIP_WORDS.search(p.path or ""):
+            continue
+        urls.append(u)
+    # Prefer sensitive/admin paths first; cap 50
+    urls.sort(key=lambda u: (0 if SENSITIVE_URL_KEYWORDS.search(urllib.parse.urlsplit(u).path or "") else 1, u))
+    urls = urls[:50]
+    matrix = []
+    candidate_count = 0
+    for u in urls:
+        row = {"url": u, "responses": {}}
+        for rp in roles:
+            r = rp["client"].get(u)
+            body = (r.get("body") or "")[:5000]
+            row["responses"][rp["role"]] = {
+                "status": r.get("status"), "len": r.get("raw_len", 0),
+                "sha": hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:12],
+                "sensitive_markers": bool(re.search(r"(?i)(admin|user_?list|password|token|secret|internal|config|tenant|email|@)", body)),
+                "error": r.get("error", ""),
+            }
+            row.setdefault("_resp", {})[rp["role"]] = r
+        matrix.append(row)
+        path = urllib.parse.urlsplit(u).path or "/"
+        anon = row["responses"].get("anonymous") or {}
+        low = anon
+        if not profiles:
+            continue
+        # Compare privileged vs lower roles; conservative candidate only.
+        if anon.get("status") in (200, 201, 204) and SENSITIVE_URL_KEYWORDS.search(path) and anon.get("sensitive_markers") and anon.get("len", 0) > 200:
+            r = row["_resp"]["anonymous"]
+            add_finding(findings, resp=r, title="Potential broken access control: sensitive route reachable anonymously", severity="medium",
+                        cwe="CWE-862", url=u, method="GET", parameter="role:anonymous",
+                        evidence="Anonymous GET returned HTTP %s (%d bytes) on sensitive-looking path %s" % (anon.get("status"), anon.get("len", 0), path),
+                        impact="If this route is intended to require authentication/authorization, anonymous users may access sensitive data or functionality.",
+                        remediation="Enforce authentication and role checks server-side on the route; verify expected role policy and return 401/403 otherwise.",
+                        validation="uncertain", validation_reason="Role-policy candidate; manual/Judge confirmation required to avoid false positives",
+                        tags=["authz", "access-control"], confidence=0.45)
+            candidate_count += 1
+        # Cross-role differential on same route where privileged role gets 2xx but a non-anonymous role does not:
+        for i in range(len(roles)):
+            for j in range(len(roles)):
+                if i == j:
+                    continue
+                ri, rj = roles[i]["role"], roles[j]["role"]
+                if ri == "anonymous":
+                    continue
+                a_i = row["responses"].get(ri) or {}
+                a_j = row["responses"].get(rj) or {}
+                if a_i.get("status") in (200, 201) and a_j.get("status") in (403, 401) and SENSITIVE_URL_KEYWORDS.search(path):
+                    # Higher-privileged role reaches what another authenticated role is denied -> candidate only if names imply privilege
+                    if re.search(r"(?i)admin|super|manager|owner", ri) or re.search(r"(?i)guest|readonly|viewer|user", rj):
+                        r = row["_resp"][ri]
+                        add_finding(findings, resp=r, title="Potential authorization bypass: role %s reaches route denied to %s" % (ri, rj),
+                                    severity="medium", cwe="CWE-863", url=u, method="GET", parameter="roles:%s>%s" % (ri, rj),
+                                    evidence="role=%s -> HTTP %s (%d bytes); role=%s -> HTTP %s" % (ri, a_i.get("status"), a_i.get("len", 0), rj, a_j.get("status")),
+                                    impact="A less privileged role may be denied while another role can reach the resource; verify expected policy.",
+                                    remediation="Centralize authorization checks and test the role/tenant matrix.",
+                                    validation="uncertain", validation_reason="Differential role matrix candidate; policy confirmation required",
+                                    tags=["authz", "rbac"], confidence=0.45)
+                        candidate_count += 1
+    clean_matrix = [{k: v for k, v in row.items() if k != "_resp"} for row in matrix]
+    return {"ran": True, "roles": [r["role"] for r in roles], "routes_tested": len(urls), "candidates": candidate_count, "matrix": clean_matrix}
+
+
+# --- OAST --------------------------------------------------------------------
+def oast_checks(client, cfg, routes, findings, a, oast):
+    if not oast:
+        return {"ran": False}
+    public = a.oast_public_url or ("http://127.0.0.1:%d" % oast.port)
+    urls = []
+    for u in routes:
+        pu = urllib.parse.urlsplit(u)
+        if not pu.query:
+            continue
+        q = urllib.parse.parse_qs(pu.query)
+        if any(SSRF_PARAM_NAMES.match(k) for k in q):
+            urls.append(u)
+    urls = urls[:20]
+    hits = 0
+    tested = 0
+    for u in urls:
+        pu = urllib.parse.urlsplit(u)
+        q = urllib.parse.parse_qs(pu.query, keep_blank_values=True)
+        for k in list(q):
+            if not SSRF_PARAM_NAMES.match(k):
+                continue
+            if tested >= 20 or client.requests_made >= cfg["max_requests"]:
+                break
+            token = "oh" + hashlib.sha256((u + k + now_iso()).encode()).hexdigest()[:16]
+            cb = public.rstrip("/") + "/" + token
+            q2 = dict(q)
+            q2[k] = [cb]
+            test_u = urllib.parse.urlunsplit((pu.scheme, pu.netloc, pu.path, urllib.parse.urlencode(q2, doseq=True), ""))
+            r = client.get(test_u)
+            tested += 1
+            time.sleep(0.8)
+            hit = oast.find_token(token)
+            if hit:
+                hits += 1
+                add_finding(findings, resp=r, title="Blind SSRF confirmed via out-of-band callback", severity="high", cwe="CWE-918",
+                            url=test_u, method="GET", parameter=k,
+                            evidence="Target requested OAST callback %s from %s (%s %s)" % (hit["path"], hit["from"], hit["method"], hit["at"]),
+                            impact="Server-side request forgery can reach internal services/metadata or exfiltrate data.",
+                            remediation="Use strict URL allowlists, block private/link-local ranges, disable dangerous schemes and require egress filtering.",
+                            validation="validated", validation_reason="Deterministic out-of-band callback hit for unique token",
+                            tags=["ssrf", "oast"], confidence=0.95)
+        if tested >= 20:
+            break
+    return {"ran": True, "tested": tested, "hits": hits}
+
+
+# --- nuclei / zap ------------------------------------------------------------
+def nuclei_checks(client, cfg, findings, a, scan_dir):
+    if a.no_nuclei or not cfg["allow_scanners"]:
+        return {"ran": False, "reason": "disabled"}
+    nb = which("nuclei", ["~/.local/bin/nuclei", "/usr/local/bin/nuclei", "/usr/bin/nuclei"])
+    if not nb:
+        return {"ran": False, "reason": "nuclei not installed"}
+    out_file = os.path.join(scan_dir, "nuclei.jsonl")
+    cmd = [nb, "-u", cfg["target"], "-jsonl", "-silent", "-severity", "low,medium,high,critical",
+           "-rl", str(max(1, int(round(cfg["rps"])))), "-c", "5", "-timeout", "10", "-retries", "1",
+           "-etags", "intrusive,dos,fuzz,brute-force", "-o", out_file]
+    for h in (cfg.get("headers") or [])[:8]:
+        if isinstance(h, dict) and h.get("name") and h.get("value") and h["name"].lower() not in ("authorization", "cookie"):
+            cmd += ["-H", "%s: %s" % (h["name"], sanitize_text(h["value"], 200))]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.nuclei_timeout)
+    except Exception as e:
+        return {"ran": False, "reason": "nuclei failed: %s" % e}
+    count = 0
+    if os.path.isfile(out_file):
+        for line in open(out_file, "r", encoding="utf-8", errors="replace"):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            info = o.get("info") or {}
+            tid = o.get("template-id") or info.get("template-id") or "nuclei"
+            sev = str(info.get("severity") or "medium").lower()
+            if sev not in ("critical", "high", "medium", "low", "info"):
+                sev = "medium"
+            matched = o.get("matched-at") or o.get("host") or cfg["target"]
+            cls = info.get("classification") or {}
+            cwe = (cls.get("cwe-id") or ["CWE-693"])[0]
+            if isinstance(cwe, list):
+                cwe = cwe[0] if cwe else "CWE-693"
+            cwe = str(cwe)
+            add_finding(findings, title="Nuclei: %s" % (info.get("name") or tid), severity=sev, cwe=cwe,
+                        url=matched, method="GET", parameter=tid,
+                        evidence=sanitize_text(json.dumps({"template": tid, "matcher": o.get("matcher-name"), "extracted": o.get("extracted-results")}, ensure_ascii=False), 2000),
+                        impact=sanitize_text(info.get("description") or "Deterministic template matched the target.", 1500),
+                        remediation=sanitize_text(info.get("remediation") or "Review the matched template and validate in context.", 1500),
+                        validation="uncertain", validation_reason="nuclei template %s (triage/Judge validation required)" % tid,
+                        source="nuclei", tags=["nuclei", tid], confidence=0.6,
+                        extra={"raw_request": sanitize_text(o.get("request"), 2000), "raw_response": sanitize_text(o.get("response"), 2000)})
+            count += 1
+    return {"ran": True, "tool": nb, "findings": count, "rc": r.returncode, "stderr": (r.stderr or "")[:300]}
+
+
+def zap_checks(client, cfg, findings, a, scan_dir):
+    if not a.with_zap:
+        return {"ran": False, "reason": "disabled"}
+    zap = which("zap-baseline.py", ["/usr/share/zaproxy/zap-baseline.py", "/usr/bin/zap-baseline.py"])
+    if not zap:
+        return {"ran": False, "reason": "zap-baseline.py not installed"}
+    out_json = os.path.join(scan_dir, "zap.json")
+    try:
+        r = subprocess.run([zap, "-t", cfg["target"], "-J", out_json, "-I"], capture_output=True, text=True, timeout=a.zap_timeout)
+    except Exception as e:
+        return {"ran": False, "reason": "zap failed: %s" % e}
+    count = 0
+    if os.path.isfile(out_json):
+        data = load_json(out_json, {}) or {}
+        for site in data.get("site") or []:
+            for alert in site.get("alerts") or []:
+                rid = alert.get("pluginId") or alert.get("alertRef") or "zap"
+                sev_map = {"3": "high", "2": "medium", "1": "low", "0": "info"}
+                sev = sev_map.get(str(alert.get("riskcode")), "medium")
+                instances = alert.get("instances") or []
+                inst = instances[0] if instances else {}
+                url = inst.get("uri") or site.get("@name") or cfg["target"]
+                add_finding(findings, title="ZAP: %s" % (alert.get("name") or alert.get("alert") or rid), severity=sev, cwe=alert.get("cweid") and ("CWE-%s" % alert.get("cweid")) or "CWE-693",
+                            url=url, method=inst.get("method") or "GET", parameter=inst.get("param") or str(rid),
+                            evidence=sanitize_text(alert.get("description") or "", 2000),
+                            impact=sanitize_text(alert.get("otherinfo") or alert.get("solution") or "", 1500),
+                            remediation=sanitize_text(alert.get("solution") or "Review ZAP alert and remediate.", 1500),
+                            validation="uncertain", validation_reason="ZAP alert %s (triage required)" % rid,
+                            source="zap", tags=["zap", str(rid)], confidence=0.5)
+                count += 1
+    return {"ran": True, "tool": zap, "findings": count, "rc": r.returncode}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="openhack-active-scan")
+    ap.add_argument("--engagement", default="")
+    ap.add_argument("--latest", action="store_true")
+    ap.add_argument("--target", default="")
+    ap.add_argument("--scope", default="")
+    ap.add_argument("--headers-json", default="")
+    ap.add_argument("--auth-config", default="")
+    ap.add_argument("--profile", choices=["safe", "standard"], default="standard")
+    ap.add_argument("--rps", type=float, default=None)
+    ap.add_argument("--timeout", type=float, default=12.0)
+    ap.add_argument("--max-requests", type=int, default=2500)
+    ap.add_argument("--no-waf-bypass", action="store_true")
+    ap.add_argument("--no-nuclei", action="store_true")
+    ap.add_argument("--nuclei-timeout", type=int, default=180)
+    ap.add_argument("--with-zap", action="store_true")
+    ap.add_argument("--zap-timeout", type=int, default=300)
+    ap.add_argument("--oast-listen", default="")
+    ap.add_argument("--oast-public-url", default="")
+    ap.add_argument("--wordlist", default="", help="Extra black-box path wordlist (default: built-in high-value list)")
+    ap.add_argument("--max-pages", type=int, default=120)
+    ap.add_argument("--max-depth", type=int, default=2)
+    ap.add_argument("--max-js", type=int, default=25)
+    ap.add_argument("--max-fuzz-paths", type=int, default=320)
+    ap.add_argument("--max-ext-checks", type=int, default=120)
+    ap.add_argument("--max-param-checks", type=int, default=25)
+    ap.add_argument("--no-fuzz", action="store_true", help="Skip wordlist/extension path fuzzing")
+    ap.add_argument("--no-params", action="store_true", help="Skip deterministic query parameter probes")
+    ap.add_argument("--output", default="")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    cfg = resolve_cfg(a)
+    cfg["no_waf_bypass"] = a.no_waf_bypass
+    cfg["max_requests"] = a.max_requests
+    cfg["wordlist_path"] = a.wordlist
+    cfg["no_fuzz"] = a.no_fuzz
+    cfg["no_params"] = a.no_params
+
+    scan_id = time.strftime("%Y%m%d-%H%M%S") + "-" + safe_name(urllib.parse.urlsplit(cfg["target"]).hostname or "target")[:30]
+    scan_dir = os.path.expanduser(a.output) if a.output else os.path.join(ACTIVE_DIR, scan_id)
+    os.makedirs(scan_dir, exist_ok=True)
+    try:
+        os.chmod(ACTIVE_DIR, 0o700)
+    except OSError:
+        pass
+
+    log("Active scan starting: target=%s scope=%s rps=%s profile=%s" % (cfg["target"], ",".join(cfg["scope"]), cfg["rps"], cfg["profile"]))
+    # Verify target is in scope before any request
+    client = HttpClient(cfg["target"], cfg["scope"], headers=cfg["headers"], max_rps=cfg["rps"], timeout=cfg["timeout"],
+                        verify_tls=cfg["verify_tls"], engagement_id=cfg["engagement_id"], allow_unsafe_methods=True,
+                        max_requests=a.max_requests)
+    if not client.scope.allow_url(cfg["target"]):
+        raise SystemExit("Target is not inside scope: %s (scope=%s)" % (cfg["target"], cfg["scope"]))
+
+    findings = []
+    phases = {}
+
+    baseline_resp = client.get(cfg["target"], use_cache=False)
+    if not baseline_resp.get("ok"):
+        raise SystemExit("Target unreachable: %s" % baseline_resp.get("error"))
+    phases["baseline"] = {"status": baseline_resp.get("status"), "raw_len": baseline_resp.get("raw_len"), "elapsed_ms": baseline_resp.get("elapsed_ms")}
+
+    log("[1/7] Discovery (links, robots/sitemap, OpenAPI, GraphQL)...")
+    routes, html_links, _ = discover(client, cfg["target"], findings, cfg)
+    phases["discovery"] = {"routes": len(routes), "html_pages": len(html_links)}
+
+    log("[2/7] Black-box crawl, JS harvesting, high-value fuzzing, sensitive pages and parameter oracles...")
+    routes_meta = {u: {"url": u} for u in routes}
+    limits = {"max_pages": a.max_pages, "max_depth": a.max_depth, "max_js": a.max_js,
+              "max_fuzz_paths": 0 if a.no_fuzz else a.max_fuzz_paths,
+              "max_ext_checks": 0 if a.no_fuzz else a.max_ext_checks,
+              "max_param_checks": 0 if a.no_params else a.max_param_checks}
+    bb_info = bb.run_blackbox_phase(client, cfg["target"], cfg, routes_meta, findings, limits=limits, log=log)
+    routes = set(routes_meta.keys()) | set(routes)
+    phases["blackbox"] = {k: v for k, v in bb_info.items() if k not in ("routes",)}
+    save_json(os.path.join(scan_dir, "coverage.json"), {
+        "generated_at": now_iso(), "target": cfg["target"], "routes": list(routes_meta.values())[:2000],
+        "forms": bb_info.get("forms") or [], "high_value_pages": bb_info.get("high_value_pages") or [],
+        "api_endpoints": bb_info.get("api_endpoints") or [], "blackbox": phases["blackbox"]})
+    save_json(os.path.join(scan_dir, "high-value-pages.json"), bb_info.get("high_value_pages") or [])
+    save_json(os.path.join(scan_dir, "api-endpoints.json"), bb_info.get("api_endpoints") or [])
+    save_json(os.path.join(scan_dir, "param-results.json"), bb_info.get("param_results") or [])
+
+    log("[3/7] Deterministic HTTP/TLS/CORS/exposure checks...")
+    security_checks(client, cfg["target"], baseline_resp, findings, cfg)
+    phases["security_checks"] = {"findings": len(findings)}
+
+    log("[4/7] WAF/IPS fingerprint and bypass probes...")
+    waf_info = waf_checks(client, cfg["target"], baseline_resp, findings, cfg)
+    phases["waf"] = waf_info
+
+    log("[5/7] Auth/role matrix and access-control candidates...")
+    authz_info = authz_checks(client, cfg, routes, findings, a)
+    phases["authz"] = {k: v for k, v in authz_info.items() if k != "matrix"}
+    save_json(os.path.join(scan_dir, "role-matrix.json"), authz_info.get("matrix") or [])
+
+    log("[6/7] OAST SSRF probes...")
+    oast = None
+    if a.oast_listen:
+        try:
+            oast = OastServer(a.oast_listen)
+            oast.start()
+            log("OAST server listening on %s:%d" % (oast.host, oast.port))
+        except Exception as e:
+            log("Could not start OAST server: %s" % e)
+            oast = None
+    oast_info = oast_checks(client, cfg, routes, findings, a, oast)
+    phases["oast"] = oast_info
+    if oast:
+        oast.stop()
+
+    log("[7/7] Optional nuclei/ZAP integrations...")
+    nuclei_info = nuclei_checks(client, cfg, findings, a, scan_dir)
+    zap_info = zap_checks(client, cfg, findings, a, scan_dir)
+    phases["nuclei"] = nuclei_info
+    phases["zap"] = zap_info
+
+    findings = dedupe_findings(findings)
+    for f in findings:
+        f.pop("_resp", None)
+    counts = {}
+    for f in findings:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    validation_counts = {}
+    for f in findings:
+        validation_counts[f["validation"]] = validation_counts.get(f["validation"], 0) + 1
+
+    result = {
+        "scan_id": scan_id,
+        "target": cfg["target"],
+        "scope": cfg["scope"],
+        "engagement_id": cfg.get("engagement_id") or "",
+        "profile": cfg["profile"],
+        "started_at": now_iso(),
+        "finished_at": now_iso(),
+        "request_stats": {"made": client.requests_made, "cache_hits": client.cache_hits, "errors": client.errors,
+                          "blocked_out_of_scope": client.blocked_out_of_scope, "max_requests": a.max_requests},
+        "phases": phases,
+        "counts": counts,
+        "validation_counts": validation_counts,
+        "routes": sorted(routes)[:2000],
+        "high_value_pages": bb_info.get("high_value_pages") or [],
+        "api_endpoints": bb_info.get("api_endpoints") or [],
+        "coverage": {"routes": len(routes), "high_value_pages": len(bb_info.get("high_value_pages") or []),
+                     "api_endpoints": len(bb_info.get("api_endpoints") or []),
+                     "param_results": bb_info.get("param_results") or []},
+        "findings": findings,
+        "waf": waf_info,
+    }
+    save_json(os.path.join(scan_dir, "findings.json"), findings)
+    save_json(os.path.join(scan_dir, "scan.json"), result)
+    save_json(os.path.join(scan_dir, "config.json"), {
+        "target": cfg["target"], "scope": cfg["scope"], "rps": cfg["rps"], "profile": cfg["profile"],
+        "verify_tls": cfg["verify_tls"], "engagement": a.engagement, "headers_json": a.headers_json,
+        "auth_config": a.auth_config, "wordlist": a.wordlist, "no_fuzz": a.no_fuzz, "no_params": a.no_params,
+        "no_waf_bypass": a.no_waf_bypass, "no_nuclei": a.no_nuclei, "with_zap": a.with_zap,
+        "max_pages": a.max_pages, "max_depth": a.max_depth, "max_js": a.max_js,
+        "max_fuzz_paths": a.max_fuzz_paths, "max_ext_checks": a.max_ext_checks,
+        "max_param_checks": a.max_param_checks, "max_requests": a.max_requests, "timeout": a.timeout})
+    save_json(os.path.join(ACTIVE_DIR, "latest.json"), {"scan_id": scan_id, "dir": scan_dir, "target": cfg["target"]})
+    # Markdown report
+    md = ["# Active Deterministic Scan — %s" % cfg["target"], "",
+          "- Scan ID: `%s`" % scan_id, "- Scope: `%s`" % ", ".join(cfg["scope"]),
+          "- Requests: %d (cache %d, errors %d, blocked out-of-scope %d)" % (client.requests_made, client.cache_hits, client.errors, client.blocked_out_of_scope),
+          "- Findings: %d (%s)" % (len(findings), ", ".join("%s=%d" % (k, counts[k]) for k in sorted(counts))),
+          ""]
+    for sev in ("critical", "high", "medium", "low", "info"):
+        fs = [f for f in findings if f["severity"] == sev]
+        if not fs:
+            continue
+        md.append("## %s (%d)" % (sev.capitalize(), len(fs)))
+        for f in fs:
+            md += ["### %s" % f["title"], "",
+                   "- URL: `%s`" % f["url"], "- CWE: %s | Validation: **%s** (confidence %.2f)" % (f["cwe"], f["validation"], f.get("confidence", 0)),
+                   "- Why: %s" % f["validationReason"], "", "```http\n%s\n```" % f.get("replay", ""), "",
+                   "**Evidence:** %s" % (f.get("evidence") or "")[:1500], ""]
+    with open(os.path.join(scan_dir, "report.md"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(md) + "\n")
+    os.chmod(os.path.join(scan_dir, "report.md"), 0o600)
+
+    if a.json:
+        print(json.dumps({"scan_id": scan_id, "dir": scan_dir, "counts": counts, "validation": validation_counts,
+                          "requests": client.requests_made, "findings": findings}, ensure_ascii=False, indent=2))
+    else:
+        print("\nActive scan complete: %s" % scan_dir)
+        print("Findings: %d  | severity=%s | validation=%s" % (len(findings), counts, validation_counts))
+        for f in findings[:15]:
+            print("  [%s] %s (%s, %s) — %s" % (f["severity"], f["title"], f["cwe"], f["validation"], f["url"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

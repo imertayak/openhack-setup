@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Export unified active-scan results (deterministic scanner + OpenHack pentest reports).
+
+Generates CSV, JSON, SARIF, Markdown, self-contained HTML and a downloadable ZIP under
+~/.openhack/active-exports/<timestamp>/ (or --out DIR).
+
+Usage:
+  openhack-active-export [--out DIR] [--no-pentests] [--only-latest] [--json]
+"""
+import argparse
+import csv
+import glob
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from openhack_active_lib import (ACTIVE_DIR, EXPORT_DIR, OH_HOME, PENTEST_DIR, SEV_ORDER, curl_command, load_json,
+                                 now_iso, sanitize_text, save_json)
+
+COLUMNS = ["id", "source", "scan", "title", "severity", "cwe", "validation", "confidence", "url", "method",
+           "parameter", "evidence", "validation_reason", "impact", "remediation", "replay", "detected_at"]
+
+
+def norm_finding(f, source, scan, extra=None):
+    url = f.get("url") or f.get("endpoint") or ""
+    method = f.get("method") or "GET"
+    req = f.get("request") or {}
+    replay = f.get("replay") or ""
+    if not replay and url:
+        replay = curl_command(method, url, req.get("headers") if isinstance(req, dict) else {}, "")
+    rec = {
+        "id": str(f.get("id") or ""),
+        "source": source,
+        "scan": scan,
+        "title": str(f.get("title") or "Untitled finding"),
+        "severity": str(f.get("severity") or "medium").lower(),
+        "cwe": str(f.get("cwe") or "CWE-000"),
+        "validation": str(f.get("validation") or "uncertain").lower(),
+        "confidence": f.get("confidence", 0.5),
+        "url": url,
+        "method": str(method).upper(),
+        "parameter": str(f.get("parameter") or ""),
+        "evidence": sanitize_text(f.get("evidence") or f.get("validator_evidence") or f.get("request_evidence") or "", 4000),
+        "validation_reason": sanitize_text(f.get("validationReason") or f.get("validation_reason") or "", 1000),
+        "impact": sanitize_text(f.get("impact") or "", 2000),
+        "remediation": sanitize_text(f.get("remediation") or "", 2000),
+        "replay": sanitize_text(replay, 1500),
+        "detected_at": f.get("detected_at") or "",
+        "tags": f.get("tags") or [],
+    }
+    if extra:
+        rec.update(extra)
+    return rec
+
+
+def collect_active(only_latest=False):
+    out = []
+    scan_files = sorted(glob.glob(os.path.join(ACTIVE_DIR, "*", "findings.json")), key=os.path.getmtime, reverse=True)
+    if only_latest and scan_files:
+        scan_files = scan_files[:1]
+    for path in scan_files:
+        d = os.path.dirname(path)
+        meta = load_json(os.path.join(d, "scan.json"), {}) or {}
+        sid = meta.get("scan_id") or os.path.basename(d)
+        for f in load_json(path, []) or []:
+            if isinstance(f, dict):
+                out.append(norm_finding(f, "deterministic-dast", "%s (%s)" % (sid, meta.get("target", "")), {"tags": f.get("tags") or []}))
+    return out
+
+
+def collect_inventory(only_latest=False):
+    hv, api = [], []
+    scans = sorted(glob.glob(os.path.join(ACTIVE_DIR, "*", "scan.json")), key=os.path.getmtime, reverse=True)
+    if only_latest and scans:
+        scans = scans[:1]
+    for sp in scans:
+        meta = load_json(sp, {}) or {}
+        sid = meta.get("scan_id") or os.path.basename(os.path.dirname(sp))
+        for x in meta.get("high_value_pages") or []:
+            hv.append({"scan": sid, "url": x.get("url"), "status": x.get("status"), "title": x.get("title"),
+                       "categories": ",".join(x.get("categories") or []), "source": x.get("source"), "type": x.get("type")})
+        for x in meta.get("api_endpoints") or []:
+            api.append({"scan": sid, "url": x.get("url"), "method": x.get("method"), "status": x.get("status"),
+                        "type": x.get("type"), "source": x.get("source")})
+    # dedupe by url, keep first
+    def dedupe(rows):
+        seen, out = set(), []
+        for r in rows:
+            k = (r.get("url"), r.get("method"))
+            if k in seen:
+                continue
+            seen.add(k); out.append(r)
+        return out
+    return dedupe(hv), dedupe(api)
+
+
+def collect_pentests(only_latest=False):
+    findings, unproven, rejected = [], [], []
+    reports = sorted(glob.glob(os.path.join(PENTEST_DIR, "*", "runs", "*", "report.json")), key=os.path.getmtime, reverse=True)
+    if only_latest and reports:
+        reports = reports[:1]
+    for rep in reports:
+        d = os.path.dirname(rep)
+        run_id = os.path.basename(d)
+        eng_id = os.path.basename(os.path.dirname(os.path.dirname(d)))
+        data = load_json(rep, {}) or {}
+        scan_label = "pentest:%s/%s" % (eng_id[:8], run_id[:8])
+        for f in data.get("findings") or []:
+            if isinstance(f, dict):
+                findings.append(norm_finding(f, "openhack-pentest", scan_label))
+        for key, bucket in (("unproven", unproven), ("rejected", rejected)):
+            for f in data.get(key) or []:
+                if isinstance(f, dict):
+                    item = norm_finding(f, "openhack-pentest", scan_label)
+                    item["validation"] = key
+                    bucket.append(item)
+    return findings, unproven, rejected
+
+
+def write_csv(path, rows):
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=COLUMNS, extrasaction="ignore", quoting=csv.QUOTE_NONNUMERIC)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in COLUMNS})
+
+
+def to_sarif(rows):
+    rules = {}
+    results = []
+    for r in rows:
+        cwe = (r.get("cwe") or "CWE-000").upper()
+        if cwe not in rules:
+            rules[cwe] = {"id": cwe, "name": cwe, "shortDescription": {"text": cwe}}
+        level = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}.get(r.get("severity"), "warning")
+        try:
+            uri = urllib.parse.urlsplit(r.get("url") or "")
+            loc_uri = (uri.path or "/") + (("?" + uri.query) if uri.query else "")
+        except Exception:
+            loc_uri = r.get("url") or ""
+        results.append({
+            "ruleId": cwe, "level": level,
+            "message": {"text": "[%s][%s] %s — %s" % (r.get("severity", "").upper(), r.get("validation", ""), r.get("title"), r.get("validation_reason", "")[:300])},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": loc_uri or "/"}}}],
+            "properties": {"source": r.get("source"), "validation": r.get("validation"), "confidence": r.get("confidence"),
+                           "finding_id": r.get("id"), "replay": r.get("replay", "")[:1000], "scan": r.get("scan")},
+        })
+    return {"version": "2.1.0", "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "runs": [{"tool": {"driver": {"name": "OpenHack Active Enhancer", "version": "2.1.1", "rules": list(rules.values())}},
+                      "results": results}]}
+
+
+HTML_TEMPLATE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenHack Active Scan Report</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif}
+header{padding:24px 32px;border-bottom:1px solid var(--border);background:var(--card);position:sticky;top:0;z-index:2}
+h1{margin:0 0 6px;font-size:22px}.muted{color:var(--muted)}.wrap{padding:24px 32px;max-width:1600px;margin:auto}
+.cards{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}.card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px 16px;min-width:120px}
+.card b{font-size:20px;display:block}.filters{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}
+input,select{background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+th,td{padding:10px 12px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}th{background:#1c2128;position:sticky;top:0}
+tr:hover td{background:#1c2128}.sev{padding:2px 8px;border-radius:999px;font-weight:600;font-size:12px;white-space:nowrap}
+.critical{background:#5c001f;color:#ffb3c7}.high{background:#4a1d00;color:#ffb77c}.medium{background:#3d3200;color:#f2cc60}.low{background:#0c2d6b;color:#a5d6ff}.info{background:#21262d;color:#c9d1d9}
+details{margin-top:4px}summary{cursor:pointer;color:var(--accent)}pre{white-space:pre-wrap;word-break:break-word;background:#0d1117;border:1px solid var(--border);padding:10px;border-radius:6px;max-height:340px;overflow:auto;font-size:12px}
+a{color:var(--accent);text-decoration:none}.small{font-size:12px;color:var(--muted)}@media print{body{background:#fff;color:#000}header{position:static}table{border-color:#999}td,th{border-color:#ccc}}
+</style></head><body>
+<header><h1>OpenHack Active Scan Report</h1><div class="muted">Generated __GEN__ · Target scope data is confidential — authorized testing only.</div></header>
+<div class="wrap">
+<div class="cards" id="cards"></div>
+<div class="filters">
+<input id="q" placeholder="Search title, URL, evidence…" style="min-width:280px">
+<select id="sev"><option value="">All severities</option><option>critical</option><option>high</option><option>medium</option><option>low</option><option>info</option></select>
+<select id="val"><option value="">All validation</option><option>validated</option><option>uncertain</option><option>unproven</option><option>rejected</option></select>
+<select id="src"><option value="">All sources</option><option>deterministic-dast</option><option>openhack-pentest</option></select>
+<span class="small" id="shown"></span>
+</div>
+<table><thead><tr><th>Severity</th><th>Title</th><th>URL / Endpoint</th><th>CWE</th><th>Validation</th><th>Source</th><th>Details</th></tr></thead><tbody id="rows"></tbody></table>
+</div>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const DATA=JSON.parse(document.getElementById('data').textContent);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const counts={};DATA.forEach(f=>counts[f.severity]=(counts[f.severity]||0)+1);
+document.getElementById('cards').innerHTML=['critical','high','medium','low','info'].map(s=>`<div class="card"><span class="muted">${s}</span><b>${counts[s]||0}</b></div>`).join('')+`<div class="card"><span class="muted">Total</span><b>${DATA.length}</b></div>`;
+function render(){const q=document.getElementById('q').value.toLowerCase(),sev=document.getElementById('sev').value,val=document.getElementById('val').value,src=document.getElementById('src').value;
+ const rows=DATA.filter(f=>(!sev||f.severity===sev)&&(!val||f.validation===val)&&(!src||f.source===src)&&(!q||JSON.stringify(f).toLowerCase().includes(q)));
+ document.getElementById('shown').textContent=`${rows.length} / ${DATA.length} findings`;
+ document.getElementById('rows').innerHTML=rows.map(f=>`<tr><td><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span></td><td><b>${esc(f.title)}</b><div class="small">${esc(f.validation_reason)}</div></td><td><a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.url)}</a><div class="small">${esc(f.method)} ${esc(f.parameter)}</div></td><td>${esc(f.cwe)}</td><td>${esc(f.validation)}</td><td>${esc(f.source)}<div class="small">${esc(f.scan)}</div></td><td><details><summary>Evidence / Replay</summary><pre>${esc(f.replay||'')}</pre><pre>${esc(f.evidence||'')}</pre><pre>${esc(f.impact||'')}</pre><pre>${esc(f.remediation||'')}</pre></details></td></tr>`).join('')}
+['q','sev','val','src'].forEach(id=>document.getElementById(id).addEventListener('input',render));render();
+</script></body></html>"""
+
+
+def write_html(path, rows, meta):
+    data = json.dumps(rows, ensure_ascii=False).replace("</", "<\\/")
+    html_out = HTML_TEMPLATE.replace("__GEN__", html.escape(meta["generated_at"])).replace("__DATA__", data)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(html_out)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="openhack-active-export")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--no-pentests", action="store_true")
+    ap.add_argument("--only-latest", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    out = os.path.expanduser(a.out) if a.out else os.path.join(EXPORT_DIR, ts)
+    os.makedirs(out, exist_ok=True)
+    try:
+        os.chmod(EXPORT_DIR, 0o700)
+    except OSError:
+        pass
+
+    active = collect_active(a.only_latest)
+    high_value_pages, api_endpoints = collect_inventory(a.only_latest)
+    pentest, pentest_unproven, pentest_rejected = ([], [], []) if a.no_pentests else collect_pentests(a.only_latest)
+    all_rows = active + pentest
+    unproven = pentest_unproven
+    needs = [r for r in all_rows if r["validation"] in ("uncertain", "unproven")] + unproven
+    validated = [r for r in all_rows if r["validation"] == "validated"]
+    hardening = [r for r in all_rows if r["severity"] in ("low", "info")]
+    all_sorted = sorted(all_rows, key=lambda r: (SEV_ORDER.get(r.get("severity"), 9), r.get("url", ""), r.get("title", "")))
+
+    write_csv(os.path.join(out, "findings.csv"), all_sorted)
+    write_csv(os.path.join(out, "validated.csv"), validated)
+    write_csv(os.path.join(out, "needs-validation.csv"), needs)
+    write_csv(os.path.join(out, "unproven.csv"), unproven)
+    write_csv(os.path.join(out, "rejected.csv"), pentest_rejected)
+    write_csv(os.path.join(out, "hardening.csv"), hardening)
+
+    summary = {"generated_at": now_iso(), "total": len(all_sorted), "sources": {"deterministic-dast": len(active), "openhack-pentest": len(pentest)},
+               "severity": {}, "validation": {}}
+    for r in all_sorted:
+        summary["severity"][r["severity"]] = summary["severity"].get(r["severity"], 0) + 1
+        summary["validation"][r["validation"]] = summary["validation"].get(r["validation"], 0) + 1
+    save_json(os.path.join(out, "findings.json"), all_sorted)
+    save_json(os.path.join(out, "high-value-pages.json"), high_value_pages)
+    save_json(os.path.join(out, "api-endpoints.json"), api_endpoints)
+    for fname, rows, cols in (("high-value-pages.csv", high_value_pages, ["scan", "url", "status", "title", "categories", "source", "type"]),
+                              ("api-endpoints.csv", api_endpoints, ["scan", "url", "method", "status", "type", "source"])):
+        with open(os.path.join(out, fname), "w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+            w.writeheader()
+            for row in rows:
+                w.writerow({k: row.get(k, "") for k in cols})
+    summary["inventory"] = {"high_value_pages": len(high_value_pages), "api_endpoints": len(api_endpoints)}
+    save_json(os.path.join(out, "summary.json"), summary)
+    save_json(os.path.join(out, "sarif.json"), to_sarif(all_sorted), 0o644)
+    write_html(os.path.join(out, "report.html"), all_sorted, summary)
+
+    md = ["# OpenHack Active Scan Unified Report", "", "- Generated: %s" % summary["generated_at"],
+          "- Total: **%d** | validated: **%d** | needs validation: **%d** | unproven: **%d**" % (
+              len(all_sorted), len(validated), len(needs), len(unproven)), ""]
+    for sev in ("critical", "high", "medium", "low", "info"):
+        fs = [r for r in all_sorted if r["severity"] == sev]
+        if not fs:
+            continue
+        md += ["## %s (%d)" % (sev.capitalize(), len(fs)), ""]
+        for r in fs:
+            md += ["### [%s] %s" % (r["validation"], r["title"]), "",
+                   "- Source: %s · %s" % (r["source"], r["scan"]), "- URL: `%s` (%s)" % (r["url"], r["method"]),
+                   "- CWE: %s · Confidence: %s" % (r["cwe"], r["confidence"]),
+                   "- Why: %s" % r["validation_reason"], "", "```http\n%s\n```" % r["replay"], ""]
+    if high_value_pages:
+        md += ["## High-value surfaces inventory", ""]
+        for x in high_value_pages[:100]:
+            md.append("- `%s` — HTTP %s · %s · %s" % (x.get("url"), x.get("status"), x.get("title") or "", x.get("categories") or ""))
+        md.append("")
+    if api_endpoints:
+        md += ["## API endpoint inventory", ""]
+        for x in api_endpoints[:150]:
+            md.append("- `%s %s` — HTTP %s · %s" % (x.get("method"), x.get("url"), x.get("status"), x.get("type") or ""))
+        md.append("")
+    with open(os.path.join(out, "report.md"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(md) + "\n")
+
+    # ZIP bundle for download
+    zip_path = os.path.join(out, "openhack-active-report-%s.zip" % ts)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name in ("report.html", "report.md", "findings.csv", "validated.csv", "needs-validation.csv", "unproven.csv",
+                     "rejected.csv", "hardening.csv", "findings.json", "sarif.json", "summary.json",
+                     "high-value-pages.json", "high-value-pages.csv", "api-endpoints.json", "api-endpoints.csv"):
+            p = os.path.join(out, name)
+            if os.path.isfile(p):
+                zf.write(p, name)
+    try:
+        os.chmod(zip_path, 0o600)
+    except OSError:
+        pass
+    latest = {"at": now_iso(), "dir": out, "zip": zip_path, "html": os.path.join(out, "report.html"),
+              "summary": summary}
+    save_json(os.path.join(EXPORT_DIR, "latest.json"), latest, 0o644)
+    if a.json:
+        print(json.dumps(latest, ensure_ascii=False, indent=2))
+    else:
+        print("Active export written: %s" % out)
+        print("Total=%d validated=%d needs-validation=%d unproven=%d rejected=%d" % (
+            len(all_sorted), len(validated), len(needs), len(unproven), len(pentest_rejected)))
+        print("HTML: %s" % os.path.join(out, "report.html"))
+        print("ZIP : %s" % zip_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

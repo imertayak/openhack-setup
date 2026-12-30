@@ -135,10 +135,18 @@ fi
 # 6) Optional Docker
 if have docker && docker info >/dev/null 2>&1; then log "Docker ready (pentest feature is available)."; else log "Info: Docker is missing/not running (required only for pentests, not for source scanning)."; fi
 
+# 7) Optional DAST tools (openhack-active-scan uses them when installed)
+if have nuclei; then log "Optional DAST tool ready: nuclei ($(command -v nuclei))"; else log "Info: nuclei not installed (optional; openhack-active-scan runs without it)."; fi
+if have zap-baseline.py || [[ -f /usr/share/zaproxy/zap-baseline.py ]]; then log "Optional DAST tool ready: ZAP baseline"; else log "Info: ZAP baseline not installed (optional; pass --with-zap when available)."; fi
+
 echo
 echo "=== Dependency status ==="
 for c in python3 curl crontab trivy gitleaks; do
   if have "$c"; then echo "  [OK]      $c -> $(command -v "$c")"; elif [[ "$c" == "crontab" ]] && ! have crontab; then echo "  [MISSING] $c (cron package)"; else echo "  [MISSING] $c"; fi
 done
 if have semgrep; then echo "  [OK]      semgrep -> $(command -v semgrep)"; elif [[ -x "$SEMGREP_VENV/bin/semgrep" ]]; then echo "  [OK]      semgrep -> $SEMGREP_VENV/bin/semgrep"; else echo "  [MISSING] semgrep"; fi
+for c in nuclei; do
+  if have "$c"; then echo "  [OK]      $c -> $(command -v "$c") (optional)"; else echo "  [info]    $c not installed (optional)"; fi
+done
+if have zap-baseline.py; then echo "  [OK]      zap-baseline.py -> $(command -v zap-baseline.py) (optional)"; elif [[ -f /usr/share/zaproxy/zap-baseline.py ]]; then echo "  [OK]      zap-baseline.py -> /usr/share/zaproxy/zap-baseline.py (optional)"; else echo "  [info]    zap-baseline.py not installed (optional)"; fi
 exit 0

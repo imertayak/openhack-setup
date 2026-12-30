@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Retest a previous deterministic active scan and report reproducible vs fixed findings.
+
+Usage: openhack-active-retest --scan-dir DIR [--out DIR] [--timeout 900]
+
+Re-runs openhack-active-scan with the saved non-secret config, then compares findings by
+normalized (url, method, parameter, cwe, title) identity. Writes retest.json and retest.md.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from openhack_active_lib import ACTIVE_DIR, load_json, now_iso, save_json
+
+
+def norm_key(f):
+    url = re.sub(r"([?&])[A-Za-z0-9_.-]+=[^&]*", r"\1*", f.get("url") or "")
+    return (url, (f.get("method") or "GET").upper(), f.get("parameter") or "", f.get("cwe") or "", (f.get("title") or "")[:120])
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="openhack-active-retest")
+    ap.add_argument("--scan-dir", required=True)
+    ap.add_argument("--out", default="")
+    ap.add_argument("--timeout", type=int, default=900)
+    a = ap.parse_args()
+    sd = os.path.abspath(os.path.expanduser(a.scan_dir))
+    old_findings = load_json(os.path.join(sd, "findings.json"), []) or []
+    cfg = load_json(os.path.join(sd, "config.json"), {}) or {}
+    if not cfg or not cfg.get("target"):
+        print("config.json not found in scan dir (scan created by an older version?)", file=sys.stderr)
+        return 1
+    out = os.path.expanduser(a.out) if a.out else os.path.join(ACTIVE_DIR, "retest-" + time.strftime("%Y%m%d-%H%M%S"))
+    script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "openhack-active-scan")
+    args = [sys.executable, script, "--target", cfg["target"], "--scope", ",".join(cfg.get("scope") or []),
+            "--rps", str(cfg.get("rps") or 5), "--profile", cfg.get("profile") or "standard",
+            "--max-pages", str(cfg.get("max_pages") or 120), "--max-depth", str(cfg.get("max_depth") or 2),
+            "--max-js", str(cfg.get("max_js") or 25), "--max-fuzz-paths", str(cfg.get("max_fuzz_paths") or 320),
+            "--max-ext-checks", str(cfg.get("max_ext_checks") or 120), "--max-param-checks", str(cfg.get("max_param_checks") or 25),
+            "--max-requests", str(cfg.get("max_requests") or 2500), "--timeout", str(cfg.get("timeout") or 12),
+            "--output", out, "--json"]
+    if cfg.get("engagement"):
+        args += ["--engagement", cfg["engagement"]]
+    if cfg.get("headers_json"):
+        args += ["--headers-json", cfg["headers_json"]]
+    if cfg.get("auth_config"):
+        args += ["--auth-config", cfg["auth_config"]]
+    if cfg.get("wordlist"):
+        args += ["--wordlist", cfg["wordlist"]]
+    if cfg.get("no_fuzz"):
+        args += ["--no-fuzz"]
+    if cfg.get("no_params"):
+        args += ["--no-params"]
+    if cfg.get("no_waf_bypass"):
+        args += ["--no-waf-bypass"]
+    if cfg.get("no_nuclei", True):
+        args += ["--no-nuclei"]
+    if cfg.get("with_zap"):
+        args += ["--with-zap"]
+    print("Retest running: %s" % " ".join(args[:6]) + " ...")
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=a.timeout)
+    except Exception as e:
+        print("Retest failed to run: %s" % e, file=sys.stderr)
+        return 1
+    new_findings = load_json(os.path.join(out, "findings.json"), []) or []
+    new_by_key = {norm_key(f): f for f in new_findings}
+    old_keys = set()
+    rows = []
+    for f in old_findings:
+        k = norm_key(f)
+        old_keys.add(k)
+        present = k in new_by_key
+        status = "still_reproducible" if present else ("fixed" if proc.returncode == 0 else "cannot_confirm")
+        rows.append({"status": status, "old": {kk: f.get(kk) for kk in ("id", "title", "severity", "cwe", "url", "parameter", "validation")},
+                     "new": (new_by_key.get(k) or {}).get("validation") if present else None})
+    new_only = [f for k, f in new_by_key.items() if k not in old_keys]
+    summary = {"old_scan": sd, "retest_scan": out, "at": now_iso(), "returncode": proc.returncode,
+               "old_total": len(old_findings), "new_total": len(new_findings),
+               "still_reproducible": sum(1 for r in rows if r["status"] == "still_reproducible"),
+               "fixed": sum(1 for r in rows if r["status"] == "fixed"),
+               "cannot_confirm": sum(1 for r in rows if r["status"] == "cannot_confirm"),
+               "new_findings": len(new_only), "rows": rows,
+               "new_findings_detail": [{kk: f.get(kk) for kk in ("id", "title", "severity", "cwe", "url", "validation")} for f in new_only],
+               "stderr_tail": (proc.stderr or "")[-1500:]}
+    os.makedirs(out, exist_ok=True)
+    save_json(os.path.join(out, "retest.json"), summary)
+    with open(os.path.join(out, "retest.md"), "w", encoding="utf-8") as fh:
+        fh.write("# Active Scan Retest\n\n- Old scan: `%s`\n- Retest scan: `%s`\n- Reproducible: **%d** | Fixed: **%d** | Cannot confirm: **%d** | New: **%d**\n\n" % (
+            sd, out, summary["still_reproducible"], summary["fixed"], summary["cannot_confirm"], summary["new_findings"]))
+        for r in rows:
+            o = r["old"]
+            fh.write("- [%s] **%s** (%s, %s) — %s\n" % (r["status"], o.get("title"), o.get("severity"), o.get("cwe"), o.get("url")))
+    print(json.dumps({k: v for k, v in summary.items() if k not in ("rows", "new_findings_detail", "stderr_tail")}, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
